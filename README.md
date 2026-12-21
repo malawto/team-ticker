@@ -289,7 +289,7 @@ go build -o team-ticker-view .
 ```sh
 cd tui
 ./build-deb.sh
-sudo apt install ./team-ticker-view_0.3.1_amd64.deb
+sudo apt install ./team-ticker-view_0.3.2_amd64.deb
 ```
 
 Installs `team-ticker-view` to `/usr/bin` for all users on the machine.

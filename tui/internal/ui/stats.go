@@ -35,9 +35,15 @@ func deref(n *int) int {
 
 // statsLines is the stats tab: season numbers, the squad, and league leaders.
 func statsLines(d *ticker.Document, width, sortBy int) []string {
-	title := "Season"
+	// ESPN's team and player season stats cover the league only, not cups or
+	// Europe, so the headings say so.
+	only := "league only"
+	if d.League != "" {
+		only = d.League + " only"
+	}
+	title := "Season · " + only
 	if d.Team != "" {
-		title = d.Team + " season"
+		title = d.Team + " season · " + only
 	}
 	var season []string
 	if width >= 110 && len(d.SeasonStats) > 1 {
@@ -62,7 +68,7 @@ func statsLines(d *ticker.Document, width, sortBy int) []string {
 
 	return joinSections(
 		section(title, season),
-		section("Squad · sorted by "+playerSorts[sortBy].name, squadLines(d.Players, width, sortBy)),
+		section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(d.Players, width, sortBy)),
 		leaders,
 	)
 }
@@ -141,7 +147,7 @@ func squadLines(players []ticker.Player, width, sortBy int) []string {
 		}
 		lines = append(lines, line)
 	}
-	lines = append(lines, dimStyle.Render("Premier League only. St starts, Min minutes, Sh shots, SoT on target, Sv saves; s changes the sort."))
+	lines = append(lines, dimStyle.Render("St starts, Min minutes, Sh shots, SoT on target, Sv saves; s changes the sort."))
 	return fit(lines, width)
 }
 

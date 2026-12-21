@@ -202,7 +202,8 @@ func TestApp_StatsSortCycles(t *testing.T) {
 		}
 		return "Wirtz"
 	}
-	if got := first(view); got != "Wirtz" || !strings.Contains(view, "sorted by apps") {
+	if got := first(view); got != "Wirtz" || !strings.Contains(view, "sorted by apps") || !strings.Contains(view, "Liverpool season · English Premier League only") ||
+		!strings.Contains(view, "Squad · English Premier League only · sorted by apps") {
 		t.Errorf("default sort put %s first", got)
 	}
 	m = send(m, key("s"))
