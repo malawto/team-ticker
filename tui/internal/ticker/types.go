@@ -22,6 +22,9 @@ type Document struct {
 	SeasonStats   []StatGroup   `json:"season_stats"`
 	Players       []Player      `json:"players"`
 	Leaders       Leaders       `json:"leaders"`
+	// Every league club by team id, and the league's average season stats.
+	Teams          map[string]TeamPage `json:"teams"`
+	LeagueAverages []StatGroup         `json:"league_averages"`
 
 	GeneratedAt string `json:"generated_at"`
 }
@@ -43,6 +46,8 @@ type Match struct {
 type LeagueMatch struct {
 	Home         string `json:"home"`
 	Away         string `json:"away"`
+	HomeID       string `json:"home_id"`
+	AwayID       string `json:"away_id"`
 	HomeScore    *int   `json:"home_score"`
 	AwayScore    *int   `json:"away_score"`
 	KickoffUTC   string `json:"kickoff_utc"`
@@ -71,12 +76,28 @@ type MatchStat struct {
 // StatGroup is a titled block of the team's season statistics. PerGame is
 // empty where an average makes no sense (percentages, ratios).
 type StatGroup struct {
-	Title string `json:"title"`
-	Stats []struct {
-		Label   string `json:"label"`
-		Value   string `json:"value"`
-		PerGame string `json:"per_game"`
-	} `json:"stats"`
+	Title string    `json:"title"`
+	Stats []StatRow `json:"stats"`
+}
+
+// StatRow is one season figure. Number is comparable between teams (a
+// per-game figure or a percentage); Better is "high", "low" or "" when
+// neither is clearly better. Older backends send neither.
+type StatRow struct {
+	Label   string   `json:"label"`
+	Value   string   `json:"value"`
+	PerGame string   `json:"per_game"`
+	Number  *float64 `json:"number"`
+	Better  string   `json:"better"`
+}
+
+// TeamPage is one club's season stats and league squad. Only the
+// configured team's squad has minutes.
+type TeamPage struct {
+	Name         string      `json:"name"`
+	Abbreviation string      `json:"abbreviation"`
+	SeasonStats  []StatGroup `json:"season_stats"`
+	Players      []Player    `json:"players"`
 }
 
 // Player is one squad member's league statistics this season. Position is
@@ -166,6 +187,7 @@ type TableRow struct {
 	GoalDifference int    `json:"goal_difference"`
 	Zone           string `json:"zone"`
 	Form           string `json:"form"` // oldest to newest, e.g. "WWDLW"
+	TeamID         string `json:"team_id"`
 	IsTeam         bool   `json:"is_team"`
 }
 

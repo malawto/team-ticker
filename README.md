@@ -114,6 +114,9 @@ knowledge:
   rejects `all` as the league slug. It also lacks minutes played, so the
   poller fetches `.../seasons/<year>/types/<type>/athletes/<id>/statistics`
   on the same host for each player who has appeared, at most hourly.
+- **Other clubs' stats and squads** come from the same season-stats and
+  roster endpoints, with team ids from the standings: 40 requests, cached
+  for an hour.
 - **Own goals are credited to the team they count for**, while the player
   named belongs to the other side.
 - **A claimed `curl`-vs-`requests` blocking difference did not reproduce.**
@@ -183,7 +186,7 @@ if its source is unavailable. `idle` also carries `table`, `full_table` and
     { "team": "Liverpool", "abbreviation": "LIV", "position": 4, "played": 16,
       "wins": 8, "draws": 5, "losses": 3, "goals_for": 23, "goals_against": 16,
       "points": 29, "goal_difference": 7, "zone": "Champions League",
-      "form": "DWLDW", "is_team": true }
+      "form": "DWLDW", "team_id": "364", "is_team": true }
   ],
   "fixtures": [
     { "opponent": "Hull City", "opponent_abbreviation": "HUL", "home_away": "away",
@@ -196,19 +199,26 @@ if its source is unavailable. `idle` also carries `table`, `full_table` and
       "venue": "Anfield", "score": { "team": 4, "opponent": 2 } }
   ],
   "league_matches": [
-    { "home": "Hull City", "away": "Tottenham Hotspur", "home_score": 2, "away_score": 0,
+    { "home": "Hull City", "away": "Tottenham Hotspur", "home_id": "306", "away_id": "367",
+      "home_score": 2, "away_score": 0,
       "kickoff_utc": "2026-12-14T20:00Z", "state": "post", "status_detail": "FT",
       "is_team": false }
   ],
   "season_stats": [
     { "title": "Attack", "stats": [
-      { "label": "Expected goals", "value": "28.1", "per_game": "1.75" } ] }
+      { "label": "Expected goals", "value": "28.1", "per_game": "1.75",
+        "number": 1.75, "better": "high" } ] }
   ],
   "players": [
     { "name": "Alexander Isak", "jersey": "9", "position": "F", "appearances": 15,
       "starts": 15, "minutes": 1236, "goals": 7, "assists": 0, "shots": 42, "shots_on_target": 18,
       "yellow_cards": 1, "red_cards": 0, "saves": 0 }
   ],
+  "teams": {
+    "359": { "name": "Arsenal", "abbreviation": "ARS",
+             "season_stats": [ ... ], "players": [ ... ] }
+  },
+  "league_averages": [ ... ],
   "leaders": {
     "goals": [ { "player": "Erling Haaland", "team": "Manchester City", "value": 15,
                  "matches": 16, "is_team": false } ],
@@ -222,7 +232,12 @@ if its source is unavailable. `idle` also carries `table`, `full_table` and
 }
 ```
 
-`form` reads oldest to newest.
+`form` reads oldest to newest. In season stats, `number` is a per-game
+figure or percentage that's comparable between teams, and `better` says
+whether `"high"` or `"low"` is better (`null` when neither). `teams` has
+every league club's season stats and squad by ESPN team id (only the
+configured team's squad has minutes); `league_averages` averages the
+clubs' season stats. The file is written as compact JSON.
 
 `mode` is `"live"` or `"matchday"` instead, with a differently-shaped
 top-level key to match:
@@ -258,18 +273,19 @@ running backend and refreshes itself every minute.
 | Tab | Shows |
 |---|---|
 | 1 Overview | Current or next match, table, fixtures, results, top news |
-| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones |
+| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones; `enter` opens the selected club's season stats against the league average, and its squad |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions |
-| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches) |
-| 6 Stats | Team season stats, the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined), and the league's top scorers and assists |
+| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` compares the selected match's two clubs side by side, with the league average |
+| 6 Stats | Team season stats against the league average (green better, red worse), the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined), and the league's top scorers and assists |
 
 During and after a match, Overview also shows both teams' match stats
 (possession, shots, corners, passing, cards) under the score.
 
 Keys: `1`–`6` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
 `g`/`G` to scroll, `r` to refresh, `q` to quit. In News, `enter` opens the
-story in your browser and `t` toggles team news only.
+story in your browser and `t` toggles team news only. In Table and Scores,
+`↑`/`↓` select a row and `enter` opens its page; `esc` goes back.
 
 ### Installing
 
@@ -289,7 +305,7 @@ go build -o team-ticker-view .
 ```sh
 cd tui
 ./build-deb.sh
-sudo apt install ./team-ticker-view_0.3.2_amd64.deb
+sudo apt install ./team-ticker-view_0.4.0_amd64.deb
 ```
 
 Installs `team-ticker-view` to `/usr/bin` for all users on the machine.

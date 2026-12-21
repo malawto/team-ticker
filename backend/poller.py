@@ -114,6 +114,9 @@ ATHLETE_STATS_URL_TEMPLATE = (
     "seasons/{year}/types/{season_type}/athletes/{athlete_id}/statistics"
 )
 ATHLETE_STATS_TTL_SECONDS = 60 * 60
+# Every other club's season stats and squad, for the drill-downs and league
+# averages: 40 requests, so refreshed hourly like the per-player stats.
+OTHER_TEAMS_TTL_SECONDS = 60 * 60
 LEADERS_LIMIT = 10
 
 # League-wide matches come from the scoreboard one month at a time: ESPN
@@ -450,6 +453,8 @@ def fetch_extras(
         ),
         "season_stats": None,
         "athlete_stats": {},
+        "team_stats": {},
+        "team_rosters": {},
         "league_months": [
             cache.get(
                 f"league_{month}",
@@ -468,6 +473,25 @@ def fetch_extras(
         extras["season_stats"] = cache.get(
             "season_stats", lambda: fetch_json(session, season_stats_url)
         )
+        for other_id in standings_team_ids(extras["standings"]):
+            if other_id == str(config.team_id):
+                extras["team_stats"][other_id] = extras["season_stats"]
+                extras["team_rosters"][other_id] = extras["roster"]
+                continue
+            stats_url = SEASON_STATS_URL_TEMPLATE.format(
+                league=config.league, team_id=other_id, **season
+            )
+            roster_url = ROSTER_URL_TEMPLATE.format(league=config.league, team_id=other_id)
+            extras["team_stats"][other_id] = cache.get(
+                f"team_stats_{other_id}",
+                lambda url=stats_url: fetch_json(session, url),
+                ttl=OTHER_TEAMS_TTL_SECONDS,
+            )
+            extras["team_rosters"][other_id] = cache.get(
+                f"team_roster_{other_id}",
+                lambda url=roster_url: fetch_json(session, url),
+                ttl=OTHER_TEAMS_TTL_SECONDS,
+            )
         for athlete_id in played_athlete_ids(extras["roster"]):
             athlete_url = ATHLETE_STATS_URL_TEMPLATE.format(
                 league=config.league, athlete_id=athlete_id, **season
@@ -819,8 +843,8 @@ def league_scores(matches: list[dict], now: datetime) -> list[dict]:
     earliest = now - timedelta(days=LEAGUE_SCORES_PAST_DAYS)
     latest = now + timedelta(days=LEAGUE_SCORES_FUTURE_DAYS)
     keys = (
-        "home", "away", "home_score", "away_score", "kickoff_utc", "state",
-        "status_detail", "is_team",
+        "home", "away", "home_id", "away_id", "home_score", "away_score",
+        "kickoff_utc", "state", "status_detail", "is_team",
     )
     return [
         {key: match[key] for key in keys}
@@ -888,8 +912,52 @@ def _row_from_entry(
         # "Relegation"; "" for mid-table.
         "zone": (entry.get("note") or {}).get("description") or "",
         "form": (form or {}).get(str(team.get("id") or ""), ""),
+        "team_id": str(team.get("id") or ""),
         "is_team": str((team.get("id") or "")) == str(team_id),
     }
+
+
+def standings_team_ids(standings_data: Optional[dict]) -> list[str]:
+    """ESPN ids of every team in the standings, in table order."""
+    ids = []
+    for entry in _standings_entries(standings_data):
+        team_id = str((entry.get("team") or {}).get("id", ""))
+        if team_id.isdigit() and team_id not in ids:
+            ids.append(team_id)
+    return ids
+
+
+def team_pages(
+    table: list[dict], team_stats: dict, team_rosters: dict, own_id: str,
+    own_players: list[dict],
+) -> tuple[dict, list[dict]]:
+    """Every club's season stats and squad, keyed by team id, plus the league
+    averages of the season stats. The configured team's squad comes in
+    already built (with minutes); other squads have none."""
+    teams: dict[str, dict] = {}
+    values = []
+    played = []
+    for row in table:
+        team_id = row.get("team_id")
+        if not team_id:
+            continue
+        stats = season_values((team_stats or {}).get(team_id))
+        if stats:
+            values.append(stats)
+            played.append(row.get("played") or 0)
+        teams[team_id] = {
+            "name": row["team"],
+            "abbreviation": row["abbreviation"],
+            "season_stats": season_stat_groups(None, row.get("played") or 0, stats),
+            "players": own_players if team_id == str(own_id)
+            else players_from_roster((team_rosters or {}).get(team_id)),
+        }
+    averages = []
+    if values:
+        averages = season_stat_groups(
+            None, sum(played) / len(played), league_average_values(values)
+        )
+    return teams, averages
 
 
 def table_slice_from_standings(
@@ -1026,87 +1094,124 @@ def _percent(part: float, whole: float) -> str:
     return f"{100 * part / whole:.0f}%" if whole else ""
 
 
-def season_stat_groups(season_data: Optional[dict], played: int) -> list[dict]:
+def season_values(season_data: Optional[dict]) -> dict[str, float]:
+    """A team's raw season stats, {name: value}."""
+    return _stat_values(((season_data or {}).get("splits") or {}).get("categories"))
+
+
+def league_average_values(teams: list[dict[str, float]]) -> dict[str, float]:
+    """The mean of each stat over the teams that report it."""
+    totals: dict[str, list[float]] = {}
+    for stats in teams:
+        for name, value in stats.items():
+            totals.setdefault(name, []).append(value)
+    return {name: sum(values) / len(values) for name, values in totals.items()}
+
+
+def season_stat_groups(
+    season_data: Optional[dict], played: float, stats: Optional[dict[str, float]] = None
+) -> list[dict]:
     """The team's season numbers, grouped for display.
 
     Some of ESPN's derived figures are wrong (savePct comes back as .007,
     draws as 0), so percentages are computed here from the underlying counts,
-    and only counts and per-game averages are taken as given.
+    and only counts and per-game averages are taken as given. Pass `stats`
+    instead of `season_data` for already-flattened values (league averages).
+
+    Each row also carries `number`, a per-game or percentage figure that's
+    comparable between teams, and `better`: "high", "low", or null when
+    neither is clearly better.
     """
-    stats = _stat_values(((season_data or {}).get("splits") or {}).get("categories"))
+    if stats is None:
+        stats = season_values(season_data)
     if not stats:
         return []
 
-    def count(name: str) -> Optional[tuple[str, str]]:
+    # Each helper returns (value, per_game, number) or None when missing.
+    def count(name: str) -> Optional[tuple[str, str, float]]:
         if name not in stats:
             return None
         value = stats[name]
-        return _count(value), f"{value / played:.1f}" if played else ""
+        if not played:
+            return _count(value), "", value
+        return _count(value), f"{value / played:.1f}", value / played
 
-    def average(name: str) -> Optional[tuple[str, str]]:
+    def average(name: str) -> Optional[tuple[str, str, float]]:
         # ESPN gives expected goals only as a per-game average.
         if name not in stats:
             return None
-        return f"{stats[name] * played:.1f}", f"{stats[name]:.2f}"
+        return f"{stats[name] * played:.1f}", f"{stats[name]:.2f}", stats[name]
 
-    def ratio(part: str, whole: str, as_percent: bool = False) -> Optional[tuple[str, str]]:
+    def ratio(part: str, whole: str, as_percent: bool = False) -> Optional[tuple[str, str, float]]:
         if part not in stats or whole not in stats or not stats[whole]:
             return None
+        rate = 100 * stats[part] / stats[whole]
         if as_percent:
-            return _percent(stats[part], stats[whole]), ""
-        return f"{_count(stats[part])}/{_count(stats[whole])}", ""
+            return f"{rate:.0f}%", "", rate
+        return f"{_count(stats[part])}/{_count(stats[whole])}", "", rate
 
-    def difference(plus: str, minus: str) -> Optional[tuple[str, str]]:
+    def difference(plus: str, minus: str) -> Optional[tuple[str, str, float]]:
         if plus not in stats or minus not in stats:
             return None
         value = stats[plus] - stats[minus]
-        return f"{value:+.0f}", f"{value / played:+.1f}" if played else ""
+        if not played:
+            return f"{value:+.0f}", "", value
+        return f"{value:+.0f}", f"{value / played:+.1f}", value / played
 
-    def possession() -> Optional[tuple[str, str]]:
-        return (f"{stats['possessionPct']:.1f}%", "") if "possessionPct" in stats else None
+    def possession() -> Optional[tuple[str, str, float]]:
+        if "possessionPct" not in stats:
+            return None
+        return f"{stats['possessionPct']:.1f}%", "", stats["possessionPct"]
 
+    high, low, neither = "high", "low", None
     groups = [
         ("Attack", [
-            ("Goals", count("totalGoals")),
-            ("Expected goals", average("avgExpectedGoals")),
-            ("Shots", count("totalShots")),
-            ("Shots on target", count("shotsOnTarget")),
-            ("Shot accuracy", ratio("shotsOnTarget", "totalShots", as_percent=True)),
-            ("Big chances created", count("bigChanceCreated")),
-            ("Penalties scored", ratio("penaltyKickGoals", "penaltyKickShots")),
-            ("Corners won", count("wonCorners")),
+            ("Goals", count("totalGoals"), high),
+            ("Expected goals", average("avgExpectedGoals"), high),
+            ("Shots", count("totalShots"), high),
+            ("Shots on target", count("shotsOnTarget"), high),
+            ("Shot accuracy", ratio("shotsOnTarget", "totalShots", as_percent=True), high),
+            ("Big chances created", count("bigChanceCreated"), high),
+            ("Penalties scored", ratio("penaltyKickGoals", "penaltyKickShots"), high),
+            ("Corners won", count("wonCorners"), high),
         ]),
         ("Possession", [
-            ("Possession", possession()),
-            ("Passes", count("totalPasses")),
-            ("Pass accuracy", ratio("accuratePasses", "totalPasses", as_percent=True)),
-            ("Crosses completed", ratio("accurateCrosses", "totalCrosses")),
-            ("Long balls completed", ratio("accurateLongBalls", "totalLongBalls")),
+            ("Possession", possession(), high),
+            ("Passes", count("totalPasses"), high),
+            ("Pass accuracy", ratio("accuratePasses", "totalPasses", as_percent=True), high),
+            ("Crosses completed", ratio("accurateCrosses", "totalCrosses"), high),
+            ("Long balls completed", ratio("accurateLongBalls", "totalLongBalls"), high),
         ]),
         ("Defence", [
-            ("Goals conceded", count("goalsConceded")),
-            ("Expected goals against", average("avgExpectedGoalsConceded")),
-            ("Clean sheets", count("cleanSheet")),
-            ("Shots faced", count("shotsFaced")),
-            ("Saves", count("saves")),
-            ("Tackles won", ratio("effectiveTackles", "totalTackles")),
-            ("Interceptions", count("interceptions")),
-            ("Clearances", count("totalClearance")),
+            ("Goals conceded", count("goalsConceded"), low),
+            ("Expected goals against", average("avgExpectedGoalsConceded"), low),
+            ("Clean sheets", count("cleanSheet"), high),
+            ("Shots faced", count("shotsFaced"), low),
+            ("Saves", count("saves"), neither),
+            ("Tackles won", ratio("effectiveTackles", "totalTackles"), high),
+            ("Interceptions", count("interceptions"), neither),
+            ("Clearances", count("totalClearance"), neither),
         ]),
         ("Discipline", [
-            ("Yellow cards", count("yellowCards")),
-            ("Red cards", count("redCards")),
-            ("Fouls committed", count("foulsCommitted")),
-            ("Fouls won", count("foulsSuffered")),
-            ("Foul differential", difference("foulsSuffered", "foulsCommitted")),
-            ("Offsides", count("offsides")),
+            ("Yellow cards", count("yellowCards"), low),
+            ("Red cards", count("redCards"), low),
+            ("Fouls committed", count("foulsCommitted"), low),
+            ("Fouls won", count("foulsSuffered"), high),
+            ("Foul differential", difference("foulsSuffered", "foulsCommitted"), high),
+            ("Offsides", count("offsides"), low),
         ]),
     ]
     result = []
     for title, rows in groups:
         stats_rows = [
-            {"label": label, "value": value[0], "per_game": value[1]}
-            for label, value in rows
+            {
+                "label": label,
+                "value": value[0],
+                "per_game": value[1],
+                "number": round(value[2], 3),
+                "better": better,
+            }
+            for label, value, better in rows
             if value is not None
         ]
         if stats_rows:
@@ -1429,6 +1534,11 @@ def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
         extras.get("standings"), team_id, form_by_team_id(matches)
     )
     team_row = next((row for row in table if row["is_team"]), None)
+    players = players_from_roster(extras.get("roster"), extras.get("athlete_stats"))
+    teams, league_averages = team_pages(
+        table, extras.get("team_stats") or {}, extras.get("team_rosters") or {},
+        team_id, players,
+    )
     team_name = (team_row or {}).get("team") or (
         (extras.get("fixtures") or {}).get("team") or {}
     ).get("displayName")
@@ -1443,9 +1553,9 @@ def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
         "season_stats": season_stat_groups(
             extras.get("season_stats"), (team_row or {}).get("played") or 0
         ),
-        "players": players_from_roster(
-            extras.get("roster"), extras.get("athlete_stats")
-        ),
+        "players": players,
+        "teams": teams,
+        "league_averages": league_averages,
         "leaders": league_leaders(extras.get("leaders"), team_id),
         "news": merge_news(
             news_from_rss(extras.get("bbc_team_news"), is_team=True)
@@ -1470,7 +1580,9 @@ def write_ticker_json(document: dict, path: str = DEFAULT_TICKER_JSON_PATH) -> N
     # Written aside and renamed so a reader never sees a half-written file.
     tmp_path = f"{path}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(document, f, indent=2, ensure_ascii=False)
+        # Compact: with every club's squad the document is a few hundred KB
+        # indented, fetched every minute by each open viewer.
+        json.dump(document, f, separators=(",", ":"), ensure_ascii=False)
     os.replace(tmp_path, path)
     log.info("wrote %s (mode=%s)", path, document.get("mode"))
 

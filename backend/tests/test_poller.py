@@ -6,6 +6,9 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from poller import (
+    league_average_values,
+    standings_team_ids,
+    team_pages,
     EXTRAS_MAX_STALE_SECONDS,
     EXTRAS_TTL_SECONDS,
     POLL_INTERVAL_BY_MODE,
@@ -792,6 +795,7 @@ class LeagueMatchesTests(unittest.TestCase):
         self.assertEqual([m["kickoff_utc"][:10] for m in scores], ["2026-12-19", "2026-12-26"])
         self.assertIsNone(scores[1]["home_score"])
         self.assertTrue(scores[0]["is_team"])
+        self.assertIn("364", (scores[0]["home_id"], scores[0]["away_id"]))
 
     def test_league_months_span_year_boundary(self):
         now = datetime(2026, 12, 28, tzinfo=timezone.utc)
@@ -939,7 +943,8 @@ class SeasonStatsTests(unittest.TestCase):
         groups = {g["title"]: {r["label"]: r for r in g["stats"]}
                   for g in season_stat_groups(data, played=10)}
 
-        self.assertEqual(groups["Attack"]["Goals"], {"label": "Goals", "value": "20", "per_game": "2.0"})
+        self.assertEqual(groups["Attack"]["Goals"], {"label": "Goals", "value": "20", "per_game": "2.0",
+                                                   "number": 2.0, "better": "high"})
         self.assertEqual(groups["Attack"]["Shot accuracy"]["value"], "25%")
         self.assertEqual(groups["Attack"]["Expected goals"]["value"], "15.0")
         self.assertEqual(groups["Possession"]["Pass accuracy"]["value"], "80%")
@@ -949,7 +954,8 @@ class SeasonStatsTests(unittest.TestCase):
     def test_foul_differential_is_fouls_won_minus_committed(self):
         data = {"splits": {"categories": _stats(foulsCommitted=218, foulsSuffered=158)}}
         rows = {r["label"]: r for r in season_stat_groups(data, played=16)[0]["stats"]}
-        self.assertEqual(rows["Foul differential"], {"label": "Foul differential", "value": "-60", "per_game": "-3.8"})
+        self.assertEqual(rows["Foul differential"], {"label": "Foul differential", "value": "-60", "per_game": "-3.8",
+                                                     "number": -3.75, "better": "high"})
         data = {"splits": {"categories": _stats(foulsCommitted=10, foulsSuffered=12)}}
         rows = {r["label"]: r for r in season_stat_groups(data, played=0)[0]["stats"]}
         self.assertEqual(rows["Foul differential"]["value"], "+2")
@@ -1001,6 +1007,53 @@ class PlayersTests(unittest.TestCase):
         })
         minutes = {p["name"]: p["minutes"] for p in players}
         self.assertEqual(minutes, {"Keeper": 1440, "Missing": None, "Bad id": None})
+
+
+class TeamPagesTests(unittest.TestCase):
+    def test_standings_team_ids_in_table_order(self):
+        standings = {"children": [{"standings": {"entries": [
+            {"team": {"id": "364"}}, {"team": {"id": "359"}}, {"team": {}}, {"team": {"id": "364"}},
+        ]}}]}
+        self.assertEqual(standings_team_ids(standings), ["364", "359"])
+        self.assertEqual(standings_team_ids(None), [])
+
+    def test_league_average_values_skips_missing(self):
+        self.assertEqual(
+            league_average_values([{"a": 1, "b": 4}, {"a": 3}]), {"a": 2, "b": 4})
+        self.assertEqual(league_average_values([]), {})
+
+    def test_pages_for_every_club_and_league_averages(self):
+        def season(goals, fouls):
+            return {"splits": {"categories": _stats(totalGoals=goals, foulsCommitted=fouls)}}
+
+        table = [
+            {"team_id": "364", "team": "Liverpool", "abbreviation": "LIV", "played": 10},
+            {"team_id": "359", "team": "Arsenal", "abbreviation": "ARS", "played": 10},
+            {"team_id": "1", "team": "No Data", "abbreviation": "NOD", "played": 10},
+            {"team_id": "", "team": "No Id", "abbreviation": "NID", "played": 10},
+        ]
+        roster = {"athletes": [{"id": "9", "displayName": "Saka",
+                                "statistics": {"splits": {"categories": _stats(appearances=5)}}}]}
+        own_players = [{"name": "Salah", "minutes": 900}]
+        teams, averages = team_pages(
+            table, {"364": season(20, 100), "359": season(30, 140)},
+            {"359": roster}, "364", own_players)
+
+        self.assertEqual(sorted(teams), ["1", "359", "364"])
+        self.assertEqual(teams["364"]["players"], own_players)
+        self.assertEqual([p["name"] for p in teams["359"]["players"]], ["Saka"])
+        self.assertIsNone(teams["359"]["players"][0]["minutes"])
+        self.assertEqual(teams["1"]["season_stats"], [])
+        self.assertEqual(teams["359"]["season_stats"][0]["stats"][0]["value"], "30")
+
+        rows = {r["label"]: r for g in averages for r in g["stats"]}
+        self.assertEqual(rows["Goals"]["value"], "25")
+        self.assertEqual(rows["Goals"]["number"], 2.5)
+        self.assertEqual(rows["Fouls committed"]["per_game"], "12.0")
+        self.assertEqual(rows["Fouls committed"]["better"], "low")
+
+    def test_no_data(self):
+        self.assertEqual(team_pages([], {}, {}, "364", []), ({}, []))
 
 
 class LeagueLeadersTests(unittest.TestCase):

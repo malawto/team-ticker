@@ -35,25 +35,12 @@ func deref(n *int) int {
 
 // statsLines is the stats tab: season numbers, the squad, and league leaders.
 func statsLines(d *ticker.Document, width, sortBy int) []string {
-	// ESPN's team and player season stats cover the league only, not cups or
-	// Europe, so the headings say so.
-	only := "league only"
-	if d.League != "" {
-		only = d.League + " only"
-	}
+	only := leagueOnly(d)
 	title := "Season · " + only
 	if d.Team != "" {
 		title = d.Team + " season · " + only
 	}
-	var season []string
-	if width >= 110 && len(d.SeasonStats) > 1 {
-		half := (len(d.SeasonStats) + 1) / 2
-		colWidth := (width - 3) / 2
-		season = columns(statGroupLines(d.SeasonStats[:half], colWidth),
-			statGroupLines(d.SeasonStats[half:], colWidth), colWidth)
-	} else {
-		season = statGroupLines(d.SeasonStats, width)
-	}
+	season := seasonBlock(d.SeasonStats, d.LeagueAverages, width)
 
 	var leaders []string
 	scorers := leaderLines("Top scorers", d.Leaders.Goals, width)
@@ -73,16 +60,105 @@ func statsLines(d *ticker.Document, width, sortBy int) []string {
 	)
 }
 
-func statGroupLines(groups []ticker.StatGroup, width int) []string {
+// leagueOnly qualifies season stats: ESPN's team and player season stats
+// cover the league only, not cups or Europe.
+func leagueOnly(d *ticker.Document) string {
+	if d.League != "" {
+		return d.League + " only"
+	}
+	return "league only"
+}
+
+// seasonBlock lays out season stat groups, in two columns when there's room.
+func seasonBlock(groups, averages []ticker.StatGroup, width int) []string {
+	need := 110
+	if len(averages) > 0 {
+		need = 2*statGroupWidth + 3
+	}
+	if width >= need && len(groups) > 1 {
+		half := (len(groups) + 1) / 2
+		colWidth := (width - 3) / 2
+		return columns(statGroupLines(groups[:half], averages, colWidth),
+			statGroupLines(groups[half:], averages, colWidth), colWidth)
+	}
+	return statGroupLines(groups, averages, width)
+}
+
+// statGroupWidth is a stat group's width with the league average column.
+const statGroupWidth = 24 + 9 + 10 + 11
+
+// statGroupLines shows each figure with its per-game rate and, when given,
+// the league average; a figure better than average is green, worse is red.
+func statGroupLines(groups, averages []ticker.StatGroup, width int) []string {
 	var sections [][]string
 	for _, g := range groups {
-		lines := []string{dimStyle.Render(padRight(g.Title, 24) + padLeft("Total", 9) + padLeft("Per game", 10))}
+		head := padRight(g.Title, 24) + padLeft("Total", 9) + padLeft("Per game", 10)
+		if len(averages) > 0 {
+			head += padLeft("League avg", 11)
+		}
+		lines := []string{dimStyle.Render(head)}
 		for _, s := range g.Stats {
-			lines = append(lines, padRight(s.Label, 24)+padLeft(s.Value, 9)+dimStyle.Render(padLeft(s.PerGame, 10)))
+			value := padLeft(s.Value, 9)
+			avg, ok := findStat(averages, g.Title, s.Label)
+			if ok && shown(s) != shown(avg) {
+				switch better(s, avg) {
+				case 1:
+					value = winStyle.Render(value)
+				case -1:
+					value = lossStyle.Render(value)
+				}
+			}
+			line := padRight(s.Label, 24) + value + dimStyle.Render(padLeft(s.PerGame, 10))
+			if len(averages) > 0 {
+				line += dimStyle.Render(padLeft(averageText(avg, ok), 11))
+			}
+			lines = append(lines, line)
 		}
 		sections = append(sections, lines)
 	}
 	return fit(joinSections(sections...), width)
+}
+
+// averageText is a league average in comparable form, or "" when missing.
+func averageText(avg ticker.StatRow, ok bool) string {
+	if !ok {
+		return ""
+	}
+	return shown(avg)
+}
+
+func findStat(groups []ticker.StatGroup, title, label string) (ticker.StatRow, bool) {
+	for _, g := range groups {
+		if g.Title != title {
+			continue
+		}
+		for _, s := range g.Stats {
+			if s.Label == label {
+				return s, true
+			}
+		}
+	}
+	return ticker.StatRow{}, false
+}
+
+// better is 1 when a beats b, -1 when b beats a, and 0 when they're level,
+// neither direction is better, or either lacks a comparable number.
+func better(a, b ticker.StatRow) int {
+	if a.Number == nil || b.Number == nil || *a.Number == *b.Number {
+		return 0
+	}
+	higher := *a.Number > *b.Number
+	switch a.Better {
+	case "high":
+	case "low":
+		higher = !higher
+	default:
+		return 0
+	}
+	if higher {
+		return 1
+	}
+	return -1
 }
 
 func squadLines(players []ticker.Player, width, sortBy int) []string {
@@ -119,9 +195,13 @@ func squadLines(players []ticker.Player, width, sortBy int) []string {
 		{"RC", 4, false, func(p ticker.Player) string { return fmt.Sprint(p.RedCards) }},
 		{"Sv", 5, true, func(p ticker.Player) string { return blankZero(p.Saves) }},
 	}
+	hasMinutes := slices.ContainsFunc(players, func(p ticker.Player) bool { return p.Minutes != nil })
 	var cols []column
 	statsWidth := 0
 	for _, c := range all {
+		if c.header == "Min" && !hasMinutes {
+			continue
+		}
 		if !c.wide || width >= 78 {
 			cols = append(cols, c)
 			statsWidth += c.width
@@ -147,7 +227,11 @@ func squadLines(players []ticker.Player, width, sortBy int) []string {
 		}
 		lines = append(lines, line)
 	}
-	lines = append(lines, dimStyle.Render("St starts, Min minutes, Sh shots, SoT on target, Sv saves; s changes the sort."))
+	note := "St starts, Sh shots, SoT on target, Sv saves; s changes the sort."
+	if hasMinutes {
+		note = "St starts, Min minutes, Sh shots, SoT on target, Sv saves; s changes the sort."
+	}
+	lines = append(lines, dimStyle.Render(note))
 	return fit(lines, width)
 }
 

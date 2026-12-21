@@ -1,0 +1,180 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/mikelawton/team-ticker-view/internal/ticker"
+)
+
+// detailView is a page opened from a tab: a club's stats from the table, or
+// a head-to-head comparison from the scores.
+type detailView struct {
+	teamID string              // set for a team page
+	match  *ticker.LeagueMatch // set for a comparison
+}
+
+func ordinal(n int) string {
+	suffix := "th"
+	if n%100 < 11 || n%100 > 13 {
+		switch n % 10 {
+		case 1:
+			suffix = "st"
+		case 2:
+			suffix = "nd"
+		case 3:
+			suffix = "rd"
+		}
+	}
+	return fmt.Sprintf("%d%s", n, suffix)
+}
+
+func standingFor(d *ticker.Document, teamID string) (ticker.TableRow, bool) {
+	for _, r := range d.Standings {
+		if r.TeamID != "" && r.TeamID == teamID {
+			return r, true
+		}
+	}
+	return ticker.TableRow{}, false
+}
+
+// standingText is e.g. "4th · 29 pts · +7 GD · form DWLDW".
+func standingText(r ticker.TableRow) string {
+	text := fmt.Sprintf("%s · %d pts · %s GD", ordinal(r.Position), r.Points, goalDifference(r.GoalDifference))
+	if r.Form != "" {
+		text += " · form " + formText(r.Form)
+	}
+	return text
+}
+
+// teamPageLines is one club's page: where it stands, its season stats
+// against the league average, and its squad.
+func teamPageLines(d *ticker.Document, teamID string, width, sortBy int) []string {
+	page, ok := d.Teams[teamID]
+	if !ok {
+		return []string{dimStyle.Render("No stats for this team yet.")}
+	}
+	var top []string
+	if row, ok := standingFor(d, teamID); ok {
+		top = []string{standingText(row)}
+	}
+	only := leagueOnly(d)
+	return joinSections(
+		section(page.Name, top),
+		section("Season · "+only, seasonBlock(page.SeasonStats, d.LeagueAverages, width)),
+		section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(page.Players, width, sortBy)),
+	)
+}
+
+// compareLines puts two clubs' season stats side by side, bolding the
+// better of each, with the league average alongside.
+func compareLines(d *ticker.Document, match ticker.LeagueMatch, width int) []string {
+	home, okHome := d.Teams[match.HomeID]
+	away, okAway := d.Teams[match.AwayID]
+
+	title := match.Home + " v " + match.Away
+	if match.State != "pre" {
+		title = fmt.Sprintf("%s %s-%s %s", match.Home, scoreText(match.HomeScore), scoreText(match.AwayScore), match.Away)
+	}
+	when := localKickoff(match.KickoffUTC)
+	if match.State != "pre" && match.StatusDetail != "" {
+		when = match.StatusDetail
+	}
+	head := []string{dimStyle.Render(when)}
+	if !okHome || !okAway {
+		return section(title, append(head, "", dimStyle.Render("No season stats for one of these teams yet.")))
+	}
+
+	const labelWidth, colWidth = 24, 10
+	showAverage := len(d.LeagueAverages) > 0 && width >= labelWidth+3*colWidth+1
+	abbreviation := func(p ticker.TeamPage) string {
+		if p.Abbreviation != "" {
+			return p.Abbreviation
+		}
+		return p.Name
+	}
+	row := func(label, a, b, avg string) string {
+		line := padRight(label, labelWidth) + padLeft(a, colWidth) + padLeft(b, colWidth)
+		if showAverage {
+			line += dimStyle.Render(padLeft(avg, colWidth+1))
+		}
+		return line
+	}
+	header := func(title string) string {
+		avg := ""
+		if showAverage {
+			avg = "League avg"
+		}
+		return dimStyle.Render(row(title, abbreviation(home), abbreviation(away), avg))
+	}
+
+	var sections [][]string
+	homeRow, okHomeRow := standingFor(d, match.HomeID)
+	awayRow, okAwayRow := standingFor(d, match.AwayID)
+	if okHomeRow && okAwayRow {
+		bold := func(a, b int, lowWins bool, format func(int) string) (string, string) {
+			x, y := format(a), format(b)
+			switch {
+			case a == b:
+				return x, y
+			case (a < b) == lowWins:
+				return scoreStyle.Render(x), y
+			default:
+				return x, scoreStyle.Render(y)
+			}
+		}
+		plain := func(n int) string { return fmt.Sprint(n) }
+		pos1, pos2 := bold(homeRow.Position, awayRow.Position, true, ordinal)
+		pts1, pts2 := bold(homeRow.Points, awayRow.Points, false, plain)
+		gd1, gd2 := bold(homeRow.GoalDifference, awayRow.GoalDifference, false, goalDifference)
+		table := []string{header("Table"), row("Position", pos1, pos2, ""), row("Points", pts1, pts2, ""),
+			row("Goal difference", gd1, gd2, "")}
+		if homeRow.Form != "" || awayRow.Form != "" {
+			table = append(table, padRight("Form", labelWidth)+padLeft(formText(homeRow.Form), colWidth)+
+				padLeft(formText(awayRow.Form), colWidth))
+		}
+		sections = append(sections, table)
+	}
+
+	for _, g := range home.SeasonStats {
+		lines := []string{header(g.Title)}
+		for _, a := range g.Stats {
+			b, ok := findStat(away.SeasonStats, g.Title, a.Label)
+			if !ok {
+				continue
+			}
+			x, y := shown(a), shown(b)
+			// Figures that read the same aren't told apart by rounding error.
+			switch better(a, b) * btoi(x != y) {
+			case 1:
+				x = scoreStyle.Render(x)
+			case -1:
+				y = scoreStyle.Render(y)
+			}
+			avg, okAvg := findStat(d.LeagueAverages, g.Title, a.Label)
+			lines = append(lines, row(a.Label, x, y, averageText(avg, okAvg)))
+		}
+		if len(lines) > 1 {
+			sections = append(sections, lines)
+		}
+	}
+	note := dimStyle.Render("Per game unless a percentage or ratio. " + strings.TrimSuffix(leagueOnly(d), " only") +
+		" matches only; the better figure is bold.")
+	return section(title, append(append(head, ""), fit(append(joinSections(sections...), "", note), width)...))
+}
+
+// shown is a figure in comparable form: per game where there is one, so
+// teams with a game in hand compare fairly, otherwise the value itself.
+func shown(s ticker.StatRow) string {
+	if s.PerGame != "" {
+		return s.PerGame
+	}
+	return s.Value
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

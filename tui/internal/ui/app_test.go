@@ -3,12 +3,15 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	"github.com/mikelawton/team-ticker-view/internal/ticker"
 )
@@ -30,7 +33,7 @@ func testDoc() *ticker.Document {
 		}},
 		LeagueMatches: []ticker.LeagueMatch{
 			{Home: "Chelsea", Away: "Aston Villa", KickoffUTC: "2026-12-21T20:00Z", State: "pre"},
-			{Home: "Everton", Away: "Liverpool", HomeScore: intPtr(0), AwayScore: intPtr(3), KickoffUTC: "2026-12-22T20:00Z", State: "in", StatusDetail: "67'", IsTeam: true},
+			{Home: "Everton", Away: "Liverpool", HomeID: "101", AwayID: "364", HomeScore: intPtr(0), AwayScore: intPtr(3), KickoffUTC: "2026-12-22T20:00Z", State: "in", StatusDetail: "67'", IsTeam: true},
 		},
 		News: []ticker.NewsItem{
 			{Title: "General story", Source: "BBC", URL: "https://example.com/1", Summary: "General summary"},
@@ -47,22 +50,137 @@ func testDoc() *ticker.Document {
 		GeneratedAt: now.Format(time.RFC3339),
 	}
 	doc.SeasonStats = []ticker.StatGroup{{Title: "Attack"}, {Title: "Defence"}}
-	doc.SeasonStats[0].Stats = append(doc.SeasonStats[0].Stats, struct {
-		Label   string `json:"label"`
-		Value   string `json:"value"`
-		PerGame string `json:"per_game"`
-	}{"Expected goals", "28.1", "1.75"})
+	doc.SeasonStats[0].Stats = append(doc.SeasonStats[0].Stats, ticker.StatRow{Label: "Expected goals", Value: "28.1", PerGame: "1.75"})
 	for i := 1; i <= 20; i++ {
-		row := ticker.TableRow{Team: fmt.Sprintf("Team %d", i), Position: i, Played: 16, Wins: 5, Form: "WWDLW"}
+		row := ticker.TableRow{Team: fmt.Sprintf("Team %d", i), TeamID: fmt.Sprint(100 + i), Position: i, Played: 16, Wins: 5, Form: "WWDLW"}
 		switch i {
 		case 2:
 			row.Team, row.Zone = "Manchester City", "Champions League"
 		case 4:
-			row.Team, row.IsTeam = "Liverpool", true
+			row.Team, row.TeamID, row.IsTeam, row.Points = "Liverpool", "364", true, 29
 		}
 		doc.Standings = append(doc.Standings, row)
 	}
+
+	stats := func(goals, perGame, fouls float64) []ticker.StatGroup {
+		return []ticker.StatGroup{
+			{Title: "Attack", Stats: []ticker.StatRow{{Label: "Goals", Value: fmt.Sprint(goals), PerGame: fmt.Sprint(perGame), Number: &perGame, Better: "high"}}},
+			{Title: "Discipline", Stats: []ticker.StatRow{{Label: "Fouls committed", Value: fmt.Sprint(fouls), PerGame: "x", Number: &fouls, Better: "low"}}},
+		}
+	}
+	doc.Teams = map[string]ticker.TeamPage{
+		"364": {Name: "Liverpool", Abbreviation: "LIV", SeasonStats: stats(23, 1.4, 13), Players: doc.Players},
+		"101": {Name: "Team 1", Abbreviation: "TM1", SeasonStats: stats(30, 1.9, 11), Players: []ticker.Player{
+			{Name: "Other Striker", Jersey: "9", Position: "F", Appearances: 12, Starts: 12, Goals: 9}}},
+	}
+	doc.LeagueAverages = stats(22, 1.38, 12)
 	return doc
+}
+
+func TestApp_DrillDownsFitTheWindow(t *testing.T) {
+	for _, size := range [][2]int{{160, 45}, {110, 30}, {80, 24}, {40, 12}, {12, 5}} {
+		// Team 1, at the top of the table, and Everton v Liverpool, the last
+		// match, both have pages.
+		for tab, pick := range map[string]string{"2": "g", "5": "G"} {
+			m := send(loaded(size[0], size[1]), key(tab), key(pick), key("enter"))
+			if m.detail == nil {
+				t.Fatalf("%v tab %s: enter opened nothing", size, tab)
+			}
+			for _, scroll := range []string{"g", "G"} {
+				lines := strings.Split(send(m, key(scroll)).View(), "\n")
+				if len(lines) != size[1] {
+					t.Errorf("%v tab %s: %d lines", size, tab, len(lines))
+				}
+				for _, line := range lines {
+					if w := ansi.StringWidth(line); w > size[0] {
+						t.Errorf("%v tab %s: line is %d wide: %q", size, tab, w, ansi.Strip(line))
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestApp_TableOpensTeamPage(t *testing.T) {
+	m := send(loaded(120, 60), key("2"))
+	if m.tableIndex != 3 {
+		t.Fatalf("table opened on row %d, want the team's row 3", m.tableIndex)
+	}
+	m = send(m, key("enter"))
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"Liverpool", "4th · 29 pts", "League avg", "1.38", "Squad · English Premier League only", "Cody Gakpo", "esc back"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("team page missing %q:\n%s", want, view)
+		}
+	}
+	if m = send(m, tea.KeyMsg{Type: tea.KeyEsc}); m.detail != nil || m.tab != tabTable {
+		t.Error("esc did not go back to the table")
+	}
+
+	// Another club's squad has no minutes, so no Min column.
+	m = send(m, key("g"), key("enter"))
+	view = ansi.Strip(m.View())
+	if !strings.Contains(view, "Other Striker") || strings.Contains(view, " Min ") {
+		t.Errorf("Team 1 page:\n%s", view)
+	}
+
+	// A club the backend sent no page for.
+	m = send(m, key("esc"), key("j"), key("enter"))
+	if m.detail != nil || !strings.Contains(m.View(), "no stats for Manchester City yet") {
+		t.Errorf("missing page: detail=%v\n%s", m.detail, ansi.Strip(m.View()))
+	}
+}
+
+func TestApp_ScoresOpenComparison(t *testing.T) {
+	m := send(loaded(100, 40), key("5"), key("G"), key("enter"))
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"Everton 0-3 Liverpool", "TM1", "LIV", "Position", "1.9", "1.4", "League avg", "Fouls committed"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("comparison missing %q:\n%s", want, view)
+		}
+	}
+	// Switching tabs closes it.
+	if send(m, key("1")).detail != nil {
+		t.Error("tab switch left the comparison open")
+	}
+	// A match without team pages says so.
+	m = send(loaded(100, 40), key("5"), key("g"), key("enter"))
+	if !strings.Contains(ansi.Strip(m.View()), "No season stats") {
+		t.Errorf("no-stats comparison:\n%s", ansi.Strip(m.View()))
+	}
+}
+
+func TestApp_RefreshKeepsSelectedTeam(t *testing.T) {
+	m := send(loaded(120, 40), key("2"))
+	doc := testDoc()
+	doc.Standings[2], doc.Standings[3] = doc.Standings[3], doc.Standings[2]
+	if m = send(m, docMsg{doc: doc}); m.tableIndex != 2 {
+		t.Errorf("selection at %d after Liverpool moved to row 2", m.tableIndex)
+	}
+}
+
+func TestBetter(t *testing.T) {
+	n := func(f float64) *float64 { return &f }
+	cases := []struct {
+		a, b ticker.StatRow
+		want int
+	}{
+		{ticker.StatRow{Number: n(2), Better: "high"}, ticker.StatRow{Number: n(1)}, 1},
+		{ticker.StatRow{Number: n(2), Better: "low"}, ticker.StatRow{Number: n(1)}, -1},
+		{ticker.StatRow{Number: n(2)}, ticker.StatRow{Number: n(1)}, 0},
+		{ticker.StatRow{Number: n(2), Better: "high"}, ticker.StatRow{Number: n(2)}, 0},
+		{ticker.StatRow{Better: "high"}, ticker.StatRow{Number: n(1)}, 0},
+	}
+	for _, c := range cases {
+		if got := better(c.a, c.b); got != c.want {
+			t.Errorf("better(%+v, %+v) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+	for n, want := range map[int]string{1: "1st", 2: "2nd", 3: "3rd", 4: "4th", 11: "11th", 12: "12th", 13: "13th", 21: "21st", 22: "22nd"} {
+		if got := ordinal(n); got != want {
+			t.Errorf("ordinal(%d) = %s", n, got)
+		}
+	}
 }
 
 func send(m model, msgs ...tea.Msg) model {
@@ -79,6 +197,8 @@ func key(s string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyEnter}
 	case "tab":
 		return tea.KeyMsg{Type: tea.KeyTab}
+	case "esc":
+		return tea.KeyMsg{Type: tea.KeyEsc}
 	}
 	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
 }
@@ -236,7 +356,7 @@ func TestLeagueLines_BoxesToday(t *testing.T) {
 	matches := testDoc().LeagueMatches
 	second, _ := parseUTC(matches[1].KickoffUTC)
 	for _, width := range []int{120, 80, 40} {
-		lines, at := leagueLines(matches, width, second)
+		lines, at, _ := leagueLines(matches, width, second, -1)
 		plain := ansi.Strip(strings.Join(lines, "\n"))
 		if !strings.HasPrefix(ansi.Strip(lines[at]), "╭─ Today · ") || !strings.Contains(plain, "╰") {
 			t.Errorf("width %d: no box at line %d:\n%s", width, at, plain)
@@ -251,10 +371,44 @@ func TestLeagueLines_BoxesToday(t *testing.T) {
 	// A day without matches still gets an empty box, in date order.
 	gap := []ticker.LeagueMatch{matches[0], matches[1]}
 	gap[1].KickoffUTC = "2026-12-23T20:00Z"
-	lines, at := leagueLines(gap, 80, second)
+	lines, at, _ := leagueLines(gap, 80, second, -1)
 	plain := ansi.Strip(strings.Join(lines, "\n"))
 	if !strings.Contains(plain, "No league matches today") || at != 3 ||
 		!strings.Contains(ansi.Strip(lines[at]), "Tuesday, December 22") {
 		t.Errorf("empty today box at %d:\n%s", at, plain)
+	}
+}
+
+// Figures that display the same are not highlighted, even when the
+// unrounded numbers differ.
+func TestCompareLines_NoHighlightForEqualLookingFigures(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	defer lipgloss.SetColorProfile(termenv.Ascii)
+
+	doc := testDoc()
+	a, b := 1.44, 1.38
+	row := func(n *float64) []ticker.StatGroup {
+		return []ticker.StatGroup{{Title: "Attack", Stats: []ticker.StatRow{{Label: "Goals", Value: "23", PerGame: "1.4", Number: n, Better: "high"}}}}
+	}
+	doc.Teams["364"] = ticker.TeamPage{Name: "Liverpool", Abbreviation: "LIV", SeasonStats: row(&a)}
+	doc.Teams["101"] = ticker.TeamPage{Name: "Team 1", Abbreviation: "TM1", SeasonStats: row(&b)}
+	match := doc.LeagueMatches[1]
+
+	goals := func(lines []string) string {
+		for _, line := range lines {
+			if strings.HasPrefix(ansi.Strip(line), "Goals") {
+				return line
+			}
+		}
+		return ""
+	}
+	bold := regexp.MustCompile(`\x1b\[1[;m]`)
+	if line := goals(compareLines(doc, match, 100)); line == "" || bold.MatchString(line) {
+		t.Errorf("equal-looking figures highlighted: %q", line)
+	}
+
+	doc.Teams["101"].SeasonStats[0].Stats[0].PerGame = "1.3"
+	if line := goals(compareLines(doc, match, 100)); !bold.MatchString(line) {
+		t.Errorf("better figure not bold: %q", line)
 	}
 }
