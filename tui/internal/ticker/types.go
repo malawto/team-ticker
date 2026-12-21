@@ -19,6 +19,9 @@ type Document struct {
 	Results       []Match       `json:"results"`
 	LeagueMatches []LeagueMatch `json:"league_matches"`
 	News          []NewsItem    `json:"news"`
+	SeasonStats   []StatGroup   `json:"season_stats"`
+	Players       []Player      `json:"players"`
+	Leaders       Leaders       `json:"leaders"`
 
 	GeneratedAt string `json:"generated_at"`
 }
@@ -57,6 +60,55 @@ type NewsItem struct {
 	IsTeam    bool   `json:"is_team"`
 }
 
+// MatchStat is one row of a match's statistics, already formatted, e.g.
+// {"Possession", "57%", "43%"}.
+type MatchStat struct {
+	Label    string `json:"label"`
+	Team     string `json:"team"`
+	Opponent string `json:"opponent"`
+}
+
+// StatGroup is a titled block of the team's season statistics. PerGame is
+// empty where an average makes no sense (percentages, ratios).
+type StatGroup struct {
+	Title string `json:"title"`
+	Stats []struct {
+		Label   string `json:"label"`
+		Value   string `json:"value"`
+		PerGame string `json:"per_game"`
+	} `json:"stats"`
+}
+
+// Player is one squad member's league statistics this season. Position is
+// G, D, M or F.
+type Player struct {
+	Name          string `json:"name"`
+	Jersey        string `json:"jersey"`
+	Position      string `json:"position"`
+	Appearances   int    `json:"appearances"`
+	Starts        int    `json:"starts"`
+	Goals         int    `json:"goals"`
+	Assists       int    `json:"assists"`
+	Shots         int    `json:"shots"`
+	ShotsOnTarget int    `json:"shots_on_target"`
+	YellowCards   int    `json:"yellow_cards"`
+	RedCards      int    `json:"red_cards"`
+	Saves         int    `json:"saves"`
+}
+
+type Leaders struct {
+	Goals   []Leader `json:"goals"`
+	Assists []Leader `json:"assists"`
+}
+
+type Leader struct {
+	Player  string `json:"player"`
+	Team    string `json:"team"`
+	Value   int    `json:"value"`
+	Matches *int   `json:"matches"`
+	IsTeam  bool   `json:"is_team"`
+}
+
 // MatchEvent is a goal or red card. Side ("team" or "opponent") is who a goal
 // counts for, so an own goal's scorer plays for the other side.
 type MatchEvent struct {
@@ -80,6 +132,7 @@ type Live struct {
 	StatusDetail string `json:"status_detail"`
 
 	Events []MatchEvent `json:"events"`
+	Stats  []MatchStat  `json:"stats"`
 }
 
 type Matchday struct {
@@ -89,6 +142,7 @@ type Matchday struct {
 	FinalScore *Score `json:"final_score,omitempty"`
 
 	Events []MatchEvent `json:"events"`
+	Stats  []MatchStat  `json:"stats"`
 }
 
 type NextFixture struct {

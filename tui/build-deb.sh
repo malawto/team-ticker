@@ -45,9 +45,9 @@ Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE_KB
 Maintainer: Mike Lawton <mikelawton@gmail.com>
 Description: Terminal client for team-ticker
- Shows ticker.json from a running team-ticker backend: live score, league
- table, fixtures, results, scores and news. Interactive by default; prints a
- single page with -once or when piped.
+ Shows ticker.json from a running team-ticker backend: live score and match
+ stats, league table, fixtures, results, scores, news, and season stats.
+ Interactive by default; prints a single page with -once or when piped.
 EOF
 
 OUT="$SCRIPT_DIR/${PKG_NAME}_${VERSION}_${ARCH}.deb"

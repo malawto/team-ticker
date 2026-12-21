@@ -13,6 +13,7 @@ from poller import (
     POLL_INTERVAL_LIVE,
     POLL_INTERVAL_MATCHDAY,
     ExtrasCache,
+    add_match_stats,
     _run_once_requested,
     build_sections,
     build_ticker_document,
@@ -21,16 +22,21 @@ from poller import (
     form_by_team_id,
     full_table_from_standings,
     headlines_from_rss,
+    league_leaders,
     league_matches,
     league_months,
     league_scores,
     make_session,
     match_events,
+    match_stats,
     merge_news,
     news_from_espn,
     news_from_rss,
+    players_from_roster,
     push_kuma_heartbeat,
     recent_results,
+    season_of,
+    season_stat_groups,
     table_slice_from_standings,
     upcoming_fixtures,
     write_ticker_json,
@@ -899,6 +905,132 @@ class DocumentTests(unittest.TestCase):
             with open(path, encoding="utf-8") as f:
                 self.assertEqual(json.load(f), {"mode": "live"})
             self.assertEqual(os.listdir(folder), ["ticker.json"])
+
+
+def _stats(**values):
+    return [{"stats": [{"name": name, "value": value} for name, value in values.items()]}]
+
+
+class SeasonStatsTests(unittest.TestCase):
+    def test_season_of_reads_year_and_type(self):
+        standings = {"season": {"year": 2026},
+                     "children": [{"standings": {"seasonType": 1, "entries": []}}]}
+        self.assertEqual(season_of(standings), {"year": 2026, "season_type": 1})
+        self.assertIsNone(season_of({"children": [{}]}))
+        self.assertIsNone(season_of(None))
+
+    def test_groups_compute_percentages_and_skip_missing_stats(self):
+        data = {"splits": {"categories": _stats(
+            totalGoals=20, totalShots=200, shotsOnTarget=50, avgExpectedGoals=1.5,
+            accuratePasses=800, totalPasses=1000, yellowCards=10,
+            savePct=0.007,  # wrong in ESPN's data; must not be shown
+        )}}
+        groups = {g["title"]: {r["label"]: r for r in g["stats"]}
+                  for g in season_stat_groups(data, played=10)}
+
+        self.assertEqual(groups["Attack"]["Goals"], {"label": "Goals", "value": "20", "per_game": "2.0"})
+        self.assertEqual(groups["Attack"]["Shot accuracy"]["value"], "25%")
+        self.assertEqual(groups["Attack"]["Expected goals"]["value"], "15.0")
+        self.assertEqual(groups["Possession"]["Pass accuracy"]["value"], "80%")
+        self.assertNotIn("Defence", groups)
+        self.assertNotIn("Big chances created", groups["Attack"])
+
+    def test_no_data(self):
+        self.assertEqual(season_stat_groups(None, 10), [])
+        self.assertEqual(season_stat_groups({"splits": {}}, 0), [])
+
+
+class PlayersTests(unittest.TestCase):
+    def _athlete(self, name, **values):
+        athlete = {"displayName": name, "jersey": "9", "position": {"abbreviation": "F"}}
+        if values:
+            athlete["statistics"] = {"splits": {"categories": _stats(**values)}}
+        return athlete
+
+    def test_players_who_have_played_most_appearances_first(self):
+        players = players_from_roster({"athletes": [
+            self._athlete("Bench", appearances=0),
+            self._athlete("Unused"),
+            self._athlete("Sub", appearances=3, subIns=3, totalGoals=1),
+            self._athlete("Starter", appearances=10, subIns=2, goalAssists=4),
+        ]})
+
+        self.assertEqual([p["name"] for p in players], ["Starter", "Sub"])
+        self.assertEqual(players[0]["starts"], 8)
+        self.assertEqual(players[0]["assists"], 4)
+        self.assertEqual(players[1]["goals"], 1)
+
+    def test_no_data(self):
+        self.assertEqual(players_from_roster(None), [])
+
+
+class LeagueLeadersTests(unittest.TestCase):
+    def test_reads_goals_and_assists_and_flags_team(self):
+        def leader(name, team_id, value):
+            return {"value": float(value), "displayValue": f"Matches: 16, Goals: {value}",
+                    "athlete": {"displayName": name, "team": {"id": team_id, "displayName": "T"}}}
+
+        data = {"stats": [
+            {"name": "goalsLeaders", "leaders": [leader("A", "382", 15), leader("B", "364", 9)]},
+            {"name": "assistsLeaders", "leaders": [leader("C", "364", 6)]},
+            {"name": "other", "leaders": [leader("D", "1", 1)]},
+        ]}
+        leaders = league_leaders(data, "364", limit=1)
+
+        self.assertEqual(leaders["goals"], [
+            {"player": "A", "team": "T", "value": 15, "matches": 16, "is_team": False}])
+        self.assertTrue(leaders["assists"][0]["is_team"])
+
+    def test_no_data(self):
+        self.assertEqual(league_leaders(None, "364"), {"goals": [], "assists": []})
+
+
+class MatchStatsTests(unittest.TestCase):
+    COMPETITION = {"id": "401", "competitors": [
+        {"team": {"id": "364"}, "statistics": [
+            {"name": "possessionPct", "displayValue": "56.7"},
+            {"name": "totalShots", "displayValue": "4"}]},
+        {"team": {"id": "368"}, "statistics": [
+            {"name": "possessionPct", "displayValue": "43.3"},
+            {"name": "totalShots", "displayValue": "2"}]},
+    ]}
+
+    def test_prefers_the_summary_boxscore(self):
+        summary = {"boxscore": {"teams": [
+            {"team": {"id": "368"}, "statistics": [
+                {"name": "totalShots", "displayValue": "2"},
+                {"name": "accuratePasses", "displayValue": "80"},
+                {"name": "totalPasses", "displayValue": "100"}]},
+            {"team": {"id": "364"}, "statistics": [
+                {"name": "totalShots", "displayValue": "5"},
+                {"name": "accuratePasses", "displayValue": "90"},
+                {"name": "totalPasses", "displayValue": "100"}]},
+        ]}}
+        self.assertEqual(match_stats(self.COMPETITION, summary, "364"), [
+            {"label": "Shots", "team": "5", "opponent": "2"},
+            {"label": "Pass accuracy", "team": "90%", "opponent": "80%"},
+        ])
+
+    def test_falls_back_to_scoreboard_statistics(self):
+        self.assertEqual(match_stats(self.COMPETITION, None, "364"), [
+            {"label": "Possession", "team": "57%", "opponent": "43%"},
+            {"label": "Shots", "team": "4", "opponent": "2"},
+        ])
+
+    def test_added_only_to_live_or_finished_matches(self):
+        session = mock.Mock()
+        scoreboard = {"events": [{"competitions": [self.COMPETITION]}]}
+        with mock.patch("poller.fetch_json", return_value=None) as fetch:
+            upcoming = {"mode": "matchday", "matchday": {"kickoff_utc": "x"}}
+            add_match_stats(session, upcoming, scoreboard, "eng.1", "364")
+            self.assertNotIn("stats", upcoming["matchday"])
+            fetch.assert_not_called()
+
+            live = {"mode": "live", "live": {}}
+            add_match_stats(session, live, scoreboard, "eng.fa", "364")
+            self.assertEqual(live["live"]["stats"][1]["label"], "Shots")
+            self.assertIn("eng.fa/summary", fetch.call_args.args[1])
+            self.assertEqual(fetch.call_args.kwargs["params"], {"event": "401"})
 
 
 if __name__ == "__main__":

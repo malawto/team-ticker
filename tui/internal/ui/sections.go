@@ -95,7 +95,7 @@ func hero(doc *ticker.Document, now time.Time) []string {
 			scoreStyle.Render(scoreText(l.Score.Team)+" — "+scoreText(l.Score.Opponent)) +
 				"  " + dimStyle.Render(strings.Join(detail, ", ")),
 		}
-		return append(lines, eventLines(l.Events)...)
+		return append(append(lines, eventLines(l.Events)...), matchStatLines(l.Stats)...)
 
 	case doc.Mode == "matchday" && doc.Matchday != nil:
 		m := doc.Matchday
@@ -103,7 +103,7 @@ func hero(doc *ticker.Document, now time.Time) []string {
 		if m.FinalScore != nil {
 			lines = append(lines, scoreStyle.Render(
 				"Final: "+scoreText(m.FinalScore.Team)+" — "+scoreText(m.FinalScore.Opponent)))
-			return append(lines, eventLines(m.Events)...)
+			return append(append(lines, eventLines(m.Events)...), matchStatLines(m.Stats)...)
 		}
 		return append(lines, dimStyle.Render("Kick-off: "+kickoffWithCountdown(m.KickoffUTC, now)))
 
@@ -155,6 +155,39 @@ func eventLines(events []ticker.MatchEvent) []string {
 		lines = append(lines, line)
 	}
 	return lines
+}
+
+// matchStatLines lays out both teams' match statistics around a centred
+// label, bolding whichever side is ahead, e.g. "  57%    Possession    43%".
+func matchStatLines(stats []ticker.MatchStat) []string {
+	if len(stats) == 0 {
+		return nil
+	}
+	lines := []string{""}
+	for _, s := range stats {
+		team, opponent := s.Team, s.Opponent
+		if a, b, ok := comparable(team, opponent); ok && a != b && s.Label != "Fouls" &&
+			!strings.HasSuffix(s.Label, "cards") && s.Label != "Offsides" {
+			if a > b {
+				team = scoreStyle.Render(team)
+			} else {
+				opponent = scoreStyle.Render(opponent)
+			}
+		}
+		label := s.Label
+		pad := max(0, 15-ansi.StringWidth(label))
+		label = strings.Repeat(" ", pad/2) + label + strings.Repeat(" ", pad-pad/2)
+		lines = append(lines, padLeft(team, 5)+"  "+dimStyle.Render(label)+"  "+opponent)
+	}
+	return lines
+}
+
+// comparable parses two formatted statistics ("57%", "12") as numbers.
+func comparable(a, b string) (float64, float64, bool) {
+	var x, y float64
+	_, errA := fmt.Sscanf(strings.TrimSuffix(a, "%"), "%g", &x)
+	_, errB := fmt.Sscanf(strings.TrimSuffix(b, "%"), "%g", &y)
+	return x, y, errA == nil && errB == nil
 }
 
 func zoneStyle(zone string) lipgloss.Style {

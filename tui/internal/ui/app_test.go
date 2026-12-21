@@ -36,8 +36,22 @@ func testDoc() *ticker.Document {
 			{Title: "General story", Source: "BBC", URL: "https://example.com/1", Summary: "General summary"},
 			{Title: "Liverpool sign keeper", Source: "ESPN", URL: "https://example.com/2", Summary: "Keeper summary", IsTeam: true},
 		},
+		Players: []ticker.Player{
+			{Name: "Florian Wirtz", Jersey: "7", Position: "M", Appearances: 16, Starts: 16, Goals: 3, Assists: 6},
+			{Name: "Cody Gakpo", Jersey: "18", Position: "F", Appearances: 10, Starts: 9, Goals: 5, Assists: 3},
+		},
+		Leaders: ticker.Leaders{
+			Goals:   []ticker.Leader{{Player: "Erling Haaland", Team: "Manchester City", Value: 15, Matches: intPtr(16)}},
+			Assists: []ticker.Leader{{Player: "Florian Wirtz", Team: "Liverpool", Value: 6, IsTeam: true}},
+		},
 		GeneratedAt: now.Format(time.RFC3339),
 	}
+	doc.SeasonStats = []ticker.StatGroup{{Title: "Attack"}, {Title: "Defence"}}
+	doc.SeasonStats[0].Stats = append(doc.SeasonStats[0].Stats, struct {
+		Label   string `json:"label"`
+		Value   string `json:"value"`
+		PerGame string `json:"per_game"`
+	}{"Expected goals", "28.1", "1.75"})
 	for i := 1; i <= 20; i++ {
 		row := ticker.TableRow{Team: fmt.Sprintf("Team %d", i), Position: i, Played: 16, Wins: 5, Form: "WWDLW"}
 		switch i {
@@ -91,7 +105,7 @@ func TestApp_EveryTabFitsTheWindow(t *testing.T) {
 }
 
 func TestApp_TabContents(t *testing.T) {
-	for tab, want := range []string{"Next: at Hull City", "Champions League", "General summary", "Tottenham Hotspur", "0-3"} {
+	for tab, want := range []string{"Next: at Hull City", "Champions League", "General summary", "Tottenham Hotspur", "0-3", "Expected goals"} {
 		m := send(loaded(120, 40), key(fmt.Sprint(tab+1)))
 		if view := ansi.Strip(m.View()); !strings.Contains(view, want) {
 			t.Errorf("%s tab missing %q:\n%s", tabNames[tab], want, view)
@@ -174,5 +188,38 @@ func TestTeamFirst(t *testing.T) {
 	news := teamFirst(testDoc().News)
 	if news[0].Title != "Liverpool sign keeper" || len(news) != 2 {
 		t.Errorf("teamFirst = %+v", news)
+	}
+}
+
+func TestApp_StatsSortCycles(t *testing.T) {
+	m := send(loaded(120, 60), key("6"))
+	view := ansi.Strip(m.View())
+	// Wirtz is also among the assist leaders further down, so compare where
+	// each name first appears.
+	first := func(view string) string {
+		if strings.Index(view, "Cody Gakpo") < strings.Index(view, "Florian Wirtz") {
+			return "Gakpo"
+		}
+		return "Wirtz"
+	}
+	if got := first(view); got != "Wirtz" || !strings.Contains(view, "sorted by apps") {
+		t.Errorf("default sort put %s first", got)
+	}
+	m = send(m, key("s"))
+	if view := ansi.Strip(m.View()); first(view) != "Gakpo" || !strings.Contains(view, "sorted by goals") {
+		t.Errorf("goals sort:\n%s", view)
+	}
+	if send(m, key("s"), key("s"), key("s"), key("s")).playerSort != 0 {
+		t.Error("sort did not wrap around")
+	}
+}
+
+func TestMatchStatLines(t *testing.T) {
+	lines := matchStatLines([]ticker.MatchStat{{Label: "Possession", Team: "57%", Opponent: "43%"}})
+	if len(lines) != 2 || strings.Join(strings.Fields(ansi.Strip(lines[1])), " ") != "57% Possession 43%" {
+		t.Errorf("matchStatLines = %q", lines)
+	}
+	if matchStatLines(nil) != nil {
+		t.Error("expected no lines without stats")
 	}
 }
