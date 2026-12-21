@@ -136,22 +136,11 @@ func (m model) withDoc(doc *ticker.Document) model {
 	return m
 }
 
-// todayOffset is the scroll position in the scores tab that puts today (or the
-// next day with matches) at the top, with older scores above it.
+// todayOffset is the scroll position in the scores tab that puts today's box
+// at the top, with older scores above it.
 func todayOffset(matches []ticker.LeagueMatch, now time.Time) int {
-	year, month, day := now.Local().Date()
-	midnight := time.Date(year, month, day, 0, 0, 0, 0, time.Local)
-	past := 0
-	for past < len(matches) {
-		if t, ok := parseUTC(matches[past].KickoffUTC); ok && !t.Before(midnight) {
-			break
-		}
-		past++
-	}
-	if past == 0 {
-		return 0
-	}
-	return len(leagueLines(matches[:past], pageWidth)) + 1
+	_, line := leagueLines(matches, pageWidth, now)
+	return line
 }
 
 func (m *model) selectStory(story ticker.NewsItem) {
@@ -359,7 +348,7 @@ func (m model) tabLines(now time.Time) []string {
 			lines = joinSections(upcoming, results)
 		}
 	case tabScores:
-		lines = leagueLines(d.LeagueMatches, w)
+		lines, _ = leagueLines(d.LeagueMatches, w, now)
 	case tabStats:
 		lines = statsLines(d, w, m.playerSort)
 	}

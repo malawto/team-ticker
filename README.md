@@ -261,7 +261,7 @@ running backend and refreshes itself every minute.
 | 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions |
-| 5 Scores | League matches from the last 8 days and next 10, opening at today |
+| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches) |
 | 6 Stats | Team season stats, the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined), and the league's top scorers and assists |
 
 During and after a match, Overview also shows both teams' match stats

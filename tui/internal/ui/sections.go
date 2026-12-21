@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -331,21 +332,31 @@ func resultLines(matches []ticker.Match, width int) []string {
 }
 
 // leagueLines groups the league's matches under a heading per local day.
-func leagueLines(matches []ticker.LeagueMatch, width int) []string {
-	nameWidth := min(24, max(6, (width-22)/2))
-	var lines []string
-	lastDay := ""
+// Today's matches sit in a box, an empty one when there are none, so the
+// day is easy to find; todayLine is the box's first line.
+func leagueLines(matches []ticker.LeagueMatch, width int, now time.Time) (lines []string, todayLine int) {
+	const statusWidth = 16
+	nameWidth := min(24, max(6, (width-29)/2))
+	inner := max(1, min(width-4, 2*nameWidth+9+statusWidth))
+
+	type day struct {
+		date  time.Time // local midnight
+		lines []string
+	}
+	midnight := func(t time.Time) time.Time {
+		y, m, d := t.Local().Date()
+		return time.Date(y, m, d, 0, 0, 0, 0, time.Local)
+	}
+	today := midnight(now)
+
+	var days []day
 	for _, m := range matches {
 		t, ok := parseUTC(m.KickoffUTC)
 		if !ok {
 			continue
 		}
-		if day := t.Local().Format("Monday, January 2"); day != lastDay {
-			if lastDay != "" {
-				lines = append(lines, "")
-			}
-			lines = append(lines, headingStyle.Render(day))
-			lastDay = day
+		if date := midnight(t); len(days) == 0 || !days[len(days)-1].date.Equal(date) {
+			days = append(days, day{date: date})
 		}
 
 		middle, status := "v", t.Local().Format("3:04 PM")
@@ -363,9 +374,43 @@ func leagueLines(matches []ticker.LeagueMatch, width int) []string {
 		} else {
 			status = dimStyle.Render(status)
 		}
-		lines = append(lines, line+" "+status)
+		days[len(days)-1].lines = append(days[len(days)-1].lines, line+" "+status)
 	}
-	return fit(lines, width)
+	if len(days) == 0 {
+		return nil, 0
+	}
+
+	at := slices.IndexFunc(days, func(d day) bool { return !d.date.Before(today) })
+	if at < 0 {
+		at = len(days)
+	}
+	if at == len(days) || !days[at].date.Equal(today) {
+		days = slices.Insert(days, at, day{date: today, lines: []string{dimStyle.Render("No league matches today")}})
+	}
+
+	for i, d := range days {
+		if i > 0 {
+			lines = append(lines, "")
+		}
+		name := d.date.Format("Monday, January 2")
+		if !d.date.Equal(today) {
+			lines = append(lines, headingStyle.Render(name))
+			for _, line := range d.lines {
+				lines = append(lines, "  "+line)
+			}
+			continue
+		}
+		todayLine = len(lines)
+		label := ansi.Truncate("Today · "+name, max(0, inner-2), "…")
+		dashes := strings.Repeat("─", max(1, inner-1-ansi.StringWidth(label)))
+		lines = append(lines, todayBorderStyle.Render("╭─ ")+todayLabelStyle.Render(label)+todayBorderStyle.Render(" "+dashes+"╮"))
+		side := todayBorderStyle.Render("│")
+		for _, line := range d.lines {
+			lines = append(lines, side+" "+padRight(line, inner)+" "+side)
+		}
+		lines = append(lines, todayBorderStyle.Render("╰"+strings.Repeat("─", inner+2)+"╯"))
+	}
+	return fit(lines, width), todayLine
 }
 
 func newsAge(published string, now time.Time) string {

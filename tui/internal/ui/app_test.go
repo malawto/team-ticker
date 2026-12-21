@@ -230,3 +230,30 @@ func TestMatchStatLines(t *testing.T) {
 }
 
 func ptr(n int) *int { return &n }
+
+func TestLeagueLines_BoxesToday(t *testing.T) {
+	matches := testDoc().LeagueMatches
+	second, _ := parseUTC(matches[1].KickoffUTC)
+	for _, width := range []int{120, 80, 40} {
+		lines, at := leagueLines(matches, width, second)
+		plain := ansi.Strip(strings.Join(lines, "\n"))
+		if !strings.HasPrefix(ansi.Strip(lines[at]), "╭─ Today · ") || !strings.Contains(plain, "╰") {
+			t.Errorf("width %d: no box at line %d:\n%s", width, at, plain)
+		}
+		for _, line := range lines {
+			if ansi.StringWidth(line) > width {
+				t.Errorf("width %d: line too wide: %q", width, ansi.Strip(line))
+			}
+		}
+	}
+
+	// A day without matches still gets an empty box, in date order.
+	gap := []ticker.LeagueMatch{matches[0], matches[1]}
+	gap[1].KickoffUTC = "2026-12-23T20:00Z"
+	lines, at := leagueLines(gap, 80, second)
+	plain := ansi.Strip(strings.Join(lines, "\n"))
+	if !strings.Contains(plain, "No league matches today") || at != 3 ||
+		!strings.Contains(ansi.Strip(lines[at]), "Tuesday, December 22") {
+		t.Errorf("empty today box at %d:\n%s", at, plain)
+	}
+}

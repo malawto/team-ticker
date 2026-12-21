@@ -26,6 +26,10 @@ var (
 				Underline(true).
 				Foreground(fgColor)
 
+	// The box around today on the scores tab.
+	todayBorderStyle = lipgloss.NewStyle().Foreground(matchdayColor)
+	todayLabelStyle  = lipgloss.NewStyle().Bold(true).Foreground(matchdayColor)
+
 	dimStyle = lipgloss.NewStyle().
 			Foreground(dimColor)
 
