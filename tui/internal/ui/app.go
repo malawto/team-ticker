@@ -1,0 +1,432 @@
+package ui
+
+import (
+	"fmt"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/mikelawton/team-ticker-view/internal/ticker"
+)
+
+// refreshEvery matches the backend's fastest poll interval (live mode).
+const refreshEvery = time.Minute
+
+const (
+	tabOverview = iota
+	tabTable
+	tabNews
+	tabFixtures
+	tabScores
+	tabCount
+)
+
+var tabNames = [tabCount]string{"Overview", "Table", "News", "Fixtures", "Scores"}
+
+// chromeHeight is the lines around the body: banner, tab bar, a blank line
+// above the body, and the footer.
+const chromeHeight = 4
+
+// newsDetailHeight is reserved under the news list for the selected story.
+const newsDetailHeight = 7
+
+type (
+	docMsg struct {
+		doc *ticker.Document
+		err error
+	}
+	tickMsg   time.Time
+	openedMsg struct{ err error }
+)
+
+type model struct {
+	fetch func() (*ticker.Document, error)
+	open  func(url string) error
+
+	doc      *ticker.Document
+	err      error  // from the latest fetch; doc keeps the last good copy
+	notice   string // shown in the footer until the next key press
+	fetching bool
+
+	width, height int
+	tab           int
+	offsets       [tabCount]int
+	newsIndex     int
+	teamNewsOnly  bool
+}
+
+// Run starts the interactive UI and blocks until the user quits.
+func Run(fetch func() (*ticker.Document, error)) error {
+	m := model{fetch: fetch, open: openInBrowser, fetching: true}
+	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
+	return err
+}
+
+func (m model) Init() tea.Cmd {
+	return tea.Batch(m.fetchCmd(), tick())
+}
+
+func (m model) fetchCmd() tea.Cmd {
+	return func() tea.Msg {
+		doc, err := m.fetch()
+		return docMsg{doc, err}
+	}
+}
+
+func tick() tea.Cmd {
+	return tea.Tick(refreshEvery, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+func openInBrowser(url string) error {
+	// The URL comes from a feed; never hand the opener anything but a web link.
+	if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
+		return fmt.Errorf("no link for this story")
+	}
+	opener := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		opener = "open"
+	}
+	return exec.Command(opener, url).Run()
+}
+
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+	case tickMsg:
+		if m.fetching {
+			return m, tick()
+		}
+		m.fetching = true
+		return m, tea.Batch(m.fetchCmd(), tick())
+	case docMsg:
+		m.fetching = false
+		m.err = msg.err
+		if msg.err == nil {
+			m = m.withDoc(msg.doc)
+		}
+	case openedMsg:
+		if msg.err != nil {
+			m.notice = "couldn't open browser: " + msg.err.Error()
+		}
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	}
+	return m.clamped(), nil
+}
+
+// withDoc swaps in fresh data, keeping the same story selected even if newer
+// ones have arrived above it.
+func (m model) withDoc(doc *ticker.Document) model {
+	var selected ticker.NewsItem
+	if news := m.news(); m.newsIndex < len(news) {
+		selected = news[m.newsIndex]
+	}
+	if m.doc == nil {
+		m.offsets[tabScores] = todayOffset(doc.LeagueMatches, time.Now())
+	}
+	m.doc = doc
+	m.selectStory(selected)
+	return m
+}
+
+// todayOffset is the scroll position in the scores tab that puts today (or the
+// next day with matches) at the top, with older scores above it.
+func todayOffset(matches []ticker.LeagueMatch, now time.Time) int {
+	year, month, day := now.Local().Date()
+	midnight := time.Date(year, month, day, 0, 0, 0, 0, time.Local)
+	past := 0
+	for past < len(matches) {
+		if t, ok := parseUTC(matches[past].KickoffUTC); ok && !t.Before(midnight) {
+			break
+		}
+		past++
+	}
+	if past == 0 {
+		return 0
+	}
+	return len(leagueLines(matches[:past], pageWidth)) + 1
+}
+
+func (m *model) selectStory(story ticker.NewsItem) {
+	for i, item := range m.news() {
+		if item.Title == story.Title && item.URL == story.URL {
+			m.newsIndex = i
+			return
+		}
+	}
+}
+
+func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m.notice = ""
+	page := max(1, m.bodyHeight()-1)
+	switch key := msg.String(); key {
+	case "q", "ctrl+c":
+		return m, tea.Quit
+	case "1", "2", "3", "4", "5":
+		m.tab = int(key[0] - '1')
+	case "tab", "right", "l":
+		m.tab = (m.tab + 1) % tabCount
+	case "shift+tab", "left", "h":
+		m.tab = (m.tab + tabCount - 1) % tabCount
+	case "down", "j":
+		m.move(1)
+	case "up", "k":
+		m.move(-1)
+	case "pgdown", " ", "ctrl+d":
+		m.move(page)
+	case "pgup", "ctrl+u":
+		m.move(-page)
+	case "home", "g":
+		m.move(-1 << 20)
+	case "end", "G":
+		m.move(1 << 20)
+	case "t":
+		if m.tab == tabNews {
+			var selected ticker.NewsItem
+			if news := m.news(); m.newsIndex < len(news) {
+				selected = news[m.newsIndex]
+			}
+			m.teamNewsOnly = !m.teamNewsOnly
+			m.newsIndex = 0
+			m.selectStory(selected)
+		}
+	case "enter", "o":
+		if news := m.news(); m.tab == tabNews && m.newsIndex < len(news) {
+			url, open := news[m.newsIndex].URL, m.open
+			return m, func() tea.Msg { return openedMsg{open(url)} }
+		}
+	case "r":
+		if !m.fetching {
+			m.fetching = true
+			return m, m.fetchCmd()
+		}
+	}
+	return m.clamped(), nil
+}
+
+func (m *model) move(delta int) {
+	if m.tab == tabNews {
+		m.newsIndex += delta
+	} else {
+		m.offsets[m.tab] += delta
+	}
+}
+
+// clamped pulls the selection and scroll offsets back into range after
+// anything that may have changed them, the data, or the window size.
+func (m model) clamped() model {
+	if m.doc == nil || m.width == 0 {
+		return m
+	}
+	m.newsIndex = max(0, min(m.newsIndex, len(m.news())-1))
+	if m.tab == tabNews {
+		// Scroll only as far as needed to keep the selection visible.
+		rows := m.newsRows()
+		offset := min(m.offsets[tabNews], m.newsIndex)
+		offset = max(offset, m.newsIndex-rows+1)
+		m.offsets[tabNews] = max(0, min(offset, len(m.news())-rows))
+		return m
+	}
+	last := len(m.tabLines(time.Now())) - m.bodyHeight()
+	m.offsets[m.tab] = max(0, min(m.offsets[m.tab], last))
+	return m
+}
+
+func (m model) bodyHeight() int { return max(1, m.height-chromeHeight) }
+
+func (m model) newsRows() int {
+	if m.bodyHeight() < 2*newsDetailHeight {
+		return m.bodyHeight()
+	}
+	return m.bodyHeight() - newsDetailHeight
+}
+
+func (m model) news() []ticker.NewsItem {
+	if m.doc == nil {
+		return nil
+	}
+	if !m.teamNewsOnly {
+		return m.doc.News
+	}
+	var team []ticker.NewsItem
+	for _, item := range m.doc.News {
+		if item.IsTeam {
+			team = append(team, item)
+		}
+	}
+	return team
+}
+
+func (m model) View() string {
+	if m.width == 0 {
+		return ""
+	}
+
+	header := bannerStyle.Foreground(idleColor).Render("TEAM TICKER")
+	var body []string
+	switch {
+	case m.doc != nil:
+		header = banner(m.doc)
+		if m.tab == tabNews {
+			body = m.newsView(time.Now())
+		} else {
+			body = m.tabLines(time.Now())
+			body = body[min(m.offsets[m.tab], len(body)):]
+		}
+	case m.err != nil:
+		body = append(wrap(m.err.Error(), m.width), "", dimStyle.Render("Retrying every minute; press r to retry now."))
+	default:
+		body = []string{dimStyle.Render("Loading…")}
+	}
+
+	body = limit(body, m.bodyHeight())
+	for len(body) < m.bodyHeight() {
+		body = append(body, "")
+	}
+
+	lines := append([]string{header, m.tabBar(), ""}, body...)
+	lines = append(lines, m.footerLine())
+	return strings.Join(fit(lines, m.width), "\n")
+}
+
+func (m model) tabBar() string {
+	var b strings.Builder
+	for i, name := range tabNames {
+		style := tabStyle
+		if i == m.tab {
+			style = activeTabStyle
+		}
+		b.WriteString(style.Render(fmt.Sprintf("%d %s", i+1, name)))
+	}
+	return b.String()
+}
+
+func (m model) footerLine() string {
+	keys := "tab switch · ↑↓ scroll · r refresh · q quit"
+	if m.tab == tabNews {
+		keys = "↑↓ select · enter open · t team only · r refresh · q quit"
+		if m.teamNewsOnly {
+			keys = "↑↓ select · enter open · t all news · r refresh · q quit"
+		}
+	}
+
+	var status string
+	switch {
+	case m.notice != "":
+		status = warnStyle.Render(m.notice)
+	case m.fetching:
+		status = dimStyle.Render("refreshing…")
+	case m.err != nil && m.doc != nil:
+		status = errorStyle.Render("refresh failed") + " " + footer(m.doc.GeneratedAt)
+	case m.doc != nil:
+		status = footer(m.doc.GeneratedAt)
+	}
+	return status + "  " + dimStyle.Render(keys)
+}
+
+// tabLines is the full, unscrolled content of every tab but news.
+func (m model) tabLines(now time.Time) []string {
+	d, w := m.doc, m.width
+	var lines []string
+	switch m.tab {
+	case tabOverview:
+		lines = m.overview(now)
+	case tabTable:
+		lines = section(d.League, tableLines(d.Standings, w))
+	case tabFixtures:
+		upcoming := section("Upcoming", fixtureLines(d.Fixtures, w))
+		results := section("Results", resultLines(d.Results, w))
+		if w >= 140 {
+			half := (w - 3) / 2
+			lines = columns(
+				section("Upcoming", fixtureLines(d.Fixtures, half)),
+				section("Results", resultLines(d.Results, half)), half)
+		} else {
+			lines = joinSections(upcoming, results)
+		}
+	case tabScores:
+		lines = leagueLines(d.LeagueMatches, w)
+	}
+	if len(lines) == 0 {
+		return []string{dimStyle.Render("Nothing here yet — the backend didn't send this section.")}
+	}
+	return lines
+}
+
+func (m model) overview(now time.Time) []string {
+	d := m.doc
+	side := func(w int) []string {
+		return joinSections(
+			section("Coming up", fixtureLines(limit(d.Fixtures, 4), w)),
+			section("Recent results", resultLines(limit(d.Results, 4), w)),
+			section("Latest news", headlineLines(limit(teamFirst(d.News), 10), w, now)),
+		)
+	}
+	top := fit(hero(d, now), m.width)
+	if m.width < 110 {
+		return joinSections(top, side(m.width), section("Table", tableLines(d.Standings, m.width)))
+	}
+	// 50 columns fits the compact table (with form); the rest goes to news.
+	const left = 50
+	return joinSections(top, columns(section("Table", tableLines(d.Standings, left)), side(m.width-left-3), left))
+}
+
+// columns places two blocks side by side, three spaces apart.
+func columns(left, right []string, leftWidth int) []string {
+	lines := make([]string, max(len(left), len(right)))
+	for i := range lines {
+		var l, r string
+		if i < len(left) {
+			l = left[i]
+		}
+		if i < len(right) {
+			r = right[i]
+		}
+		lines[i] = padRight(l, leftWidth) + "   " + r
+	}
+	return lines
+}
+
+func (m model) newsView(now time.Time) []string {
+	news := m.news()
+	if len(news) == 0 {
+		return []string{dimStyle.Render("No news to show.")}
+	}
+
+	rows := m.newsRows()
+	start := min(m.offsets[tabNews], len(news)-1)
+	var lines []string
+	for i, item := range limit(news[start:], rows) {
+		line := padRight(headlineLine(item, now), m.width)
+		switch {
+		case start+i == m.newsIndex:
+			line = selectedStyle.Render(line)
+		case item.IsTeam:
+			line = teamRowStyle.Render(line)
+		}
+		lines = append(lines, line)
+	}
+	if rows == m.bodyHeight() {
+		return lines // too short a window for the detail pane
+	}
+	for len(lines) < rows {
+		lines = append(lines, "")
+	}
+
+	item := news[m.newsIndex]
+	textWidth := min(m.width, 100)
+	detail := []string{dimStyle.Render(strings.Repeat("─", m.width))}
+	detail = append(detail, limit(wrap(headingStyle.Render(item.Title), textWidth), 2)...)
+	summary := wrap(item.Summary, textWidth)
+	if room := newsDetailHeight - len(detail) - 1; len(summary) > room {
+		summary = summary[:room]
+		summary[room-1] = ansi.Truncate(summary[room-1], textWidth-1, "") + "…"
+	}
+	detail = append(detail, summary...)
+	return append(append(lines, detail...), dimStyle.Render(item.URL))
+}

@@ -1,7 +1,6 @@
-// team-ticker-view fetches ticker.json from a running team-ticker backend
-// and prints a single formatted page to stdout — a terminal equivalent of
-// the Matrix Portal display, not a full interactive TUI. Run it again (or
-// alias it, or wrap it in `watch`) for a fresh look.
+// team-ticker-view is a terminal client for a running team-ticker backend's
+// ticker.json: an interactive, self-refreshing UI by default, or a single
+// printed page with -once or when stdout isn't a terminal.
 package main
 
 import (
@@ -12,18 +11,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+
 	"github.com/mikelawton/team-ticker-view/internal/config"
 	"github.com/mikelawton/team-ticker-view/internal/ticker"
 	"github.com/mikelawton/team-ticker-view/internal/ui"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	var (
 		urlFlag = flag.String("url", "", "URL of ticker.json — overrides any saved setting, just for this run")
 		setURL  = flag.String("set-url", "", "save this URL as the default and exit (no fetch)")
 		timeout = flag.Duration("timeout", 5*time.Second, "HTTP request timeout")
+		once    = flag.Bool("once", false, "print one page and exit instead of starting the interactive UI")
 		showVer = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -49,7 +51,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	doc, err := ticker.Fetch(url, *timeout)
+	fetch := func() (*ticker.Document, error) { return ticker.Fetch(url, *timeout) }
+
+	if !*once && term.IsTerminal(os.Stdout.Fd()) && term.IsTerminal(os.Stdin.Fd()) {
+		if err := ui.Run(fetch); err != nil {
+			fmt.Fprintln(os.Stderr, "team-ticker-view:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	doc, err := fetch()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "team-ticker-view:", err)
 		os.Exit(1)

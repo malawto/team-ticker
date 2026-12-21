@@ -3,8 +3,9 @@
 Fetches the configured team's current fixture status from ESPN's
 (unofficial) soccer scoreboard API, determines whether a match is live,
 upcoming/just-finished today ("matchday"), or there's no match today
-("idle"), and writes the result to ticker.json. Idle mode also fills in
-next fixture, a league table slice, and BBC Sport headlines.
+("idle"), and writes the result to ticker.json. Alongside that, in every
+mode, it writes the league table, the team's fixtures and results across all
+competitions, recent/upcoming league scores, and merged ESPN + BBC news.
 
 Which team/league to track is configured via the TEAM_ID and LEAGUE
 environment variables (see .env.example) — this module has no team baked in.
@@ -22,16 +23,20 @@ waiting out the current sleep.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
@@ -63,14 +68,49 @@ STANDINGS_URL_TEMPLATE = (
     "https://site.api.espn.com/apis/v2/sports/soccer/{league}/standings"
 )
 
-# General football news, not per-league — BBC doesn't offer a per-league feed.
+# General football news, not per-league — BBC doesn't offer a per-league feed,
+# but does have per-team ones (see BBC_TEAM_SLUG in .env.example).
 HEADLINES_URL = "https://feeds.bbci.co.uk/sport/football/rss.xml"
+BBC_TEAM_FEED_URL_TEMPLATE = (
+    "https://feeds.bbci.co.uk/sport/football/teams/{slug}/rss.xml"
+)
+DEFAULT_BBC_TEAM_SLUG = "liverpool"  # only applied when TEAM_ID is the default
 
-# The team "schedule" endpoint only returns already-played fixtures (verified
-# against the real API — `?season=` and `?half=` don't change that), so next
-# fixture is found by querying the scoreboard with a forward-looking `dates`
-# range instead.
-NEXT_FIXTURE_LOOKAHEAD_DAYS = 30
+ESPN_NEWS_URL_TEMPLATE = (
+    "https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/news"
+)
+
+# The "all" league slug covers every competition (league, cups, Europe).
+# Without `fixture=true` this endpoint only returns already-played matches;
+# with it, only upcoming ones.
+TEAM_SCHEDULE_URL_TEMPLATE = (
+    "https://site.api.espn.com/apis/site/v2/sports/soccer/all/teams/"
+    "{team_id}/schedule"
+)
+
+# League-wide matches come from the scoreboard one month at a time: ESPN
+# rejects multi-day `dates=YYYYMMDD-YYYYMMDD` ranges with a 400, but
+# `dates=YYYYMM` works. The lookback has to be long enough to find each
+# team's last FORM_LENGTH league matches.
+LEAGUE_LOOKBACK_DAYS = 45
+LEAGUE_SCORES_PAST_DAYS = 8
+LEAGUE_SCORES_FUTURE_DAYS = 10
+FORM_LENGTH = 5
+
+FIXTURES_LIMIT = 15
+RESULTS_LIMIT = 15
+NEWS_LIMIT = 30  # each, for team news and for general news
+ESPN_NEWS_FETCH_LIMIT = 30
+
+# Everything besides the live score changes slowly, so it isn't refetched on
+# every 60s live cycle. If a source fails, its last good copy is reused for
+# up to EXTRAS_MAX_STALE_SECONDS before being dropped.
+EXTRAS_TTL_SECONDS = 600
+EXTRAS_MAX_STALE_SECONDS = 6 * 3600
+
+# How long after kickoff a match still counts as "on" even if the local
+# calendar date has since rolled over.
+MATCH_WINDOW = timedelta(hours=4)
 
 # How many places above/below the configured team to include in idle mode's
 # table slice, and how many headlines to surface.
@@ -127,6 +167,7 @@ class Config:
     ticker_json_path: str
     kuma_push_url: Optional[str]
     local_tz: ZoneInfo
+    bbc_team_slug: Optional[str] = None
 
 
 def load_config() -> Config:
@@ -168,6 +209,11 @@ def load_config() -> Config:
         )
         sys.exit(1)
 
+    # Optional: without it, news still includes ESPN's team feed.
+    bbc_team_slug = os.environ.get("BBC_TEAM_SLUG", "").strip()
+    if not bbc_team_slug and team_id == DEFAULT_TEAM_ID:
+        bbc_team_slug = DEFAULT_BBC_TEAM_SLUG
+
     return Config(
         team_id=team_id,
         league=league,
@@ -181,6 +227,7 @@ def load_config() -> Config:
         # no warning spam - this isn't a fail-fast field like TEAM_ID.
         kuma_push_url=os.environ.get("KUMA_PUSH_URL", "").strip() or None,
         local_tz=local_tz,
+        bbc_team_slug=bbc_team_slug or None,
     )
 
 
@@ -288,21 +335,92 @@ def push_kuma_heartbeat(
         log.error("Kuma heartbeat push failed: %s", exc)
 
 
-def fetch_upcoming_scoreboard(
-    session: requests.Session,
-    scoreboard_url: str,
-    now: Optional[datetime] = None,
-    days_ahead: int = NEXT_FIXTURE_LOOKAHEAD_DAYS,
-) -> Optional[dict]:
-    """Fetch a forward-looking window of fixtures via the `dates` range param.
+def league_months(now: datetime) -> list[str]:
+    """The YYYYMM values covering the league lookback/lookahead window."""
+    day = (now - timedelta(days=LEAGUE_LOOKBACK_DAYS)).date().replace(day=1)
+    last = (now + timedelta(days=LEAGUE_SCORES_FUTURE_DAYS)).date()
+    months = []
+    while day <= last:
+        months.append(f"{day:%Y%m}")
+        day = (day + timedelta(days=32)).replace(day=1)
+    return months
 
-    Same response shape as the plain scoreboard endpoint, just covering
-    [now, now + days_ahead] instead of "today".
+
+class ExtrasCache:
+    """Raw payloads for everything except the current scoreboard.
+
+    Each source is refreshed at most every EXTRAS_TTL_SECONDS, and falls back
+    to its last good copy when a refresh fails — one flaky feed shouldn't
+    blank a section that was fine a few minutes ago.
     """
-    now = now or datetime.now(timezone.utc)
-    end = now + timedelta(days=days_ahead)
-    dates_param = f"{now:%Y%m%d}-{end:%Y%m%d}"
-    return fetch_json(session, scoreboard_url, params={"dates": dates_param})
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._entries: dict[str, tuple[float, Any]] = {}
+
+    def get(self, key: str, fetch: Callable[[], Any]) -> Any:
+        now = self._clock()
+        cached = self._entries.get(key)
+        if cached and now - cached[0] < EXTRAS_TTL_SECONDS:
+            return cached[1]
+
+        value = fetch()
+        if value is not None:
+            self._entries[key] = (now, value)
+            return value
+        if cached and now - cached[0] < EXTRAS_MAX_STALE_SECONDS:
+            log.warning("reusing last good copy of %s", key)
+            return cached[1]
+        return None
+
+
+def fetch_extras(
+    session: requests.Session, config: Config, cache: ExtrasCache, now: datetime
+) -> dict:
+    schedule_url = TEAM_SCHEDULE_URL_TEMPLATE.format(team_id=config.team_id)
+    news_url = ESPN_NEWS_URL_TEMPLATE.format(league=config.league)
+
+    extras = {
+        "standings": cache.get(
+            "standings", lambda: fetch_standings(session, config.standings_url)
+        ),
+        "fixtures": cache.get(
+            "fixtures",
+            lambda: fetch_json(session, schedule_url, params={"fixture": "true"}),
+        ),
+        "results": cache.get("results", lambda: fetch_json(session, schedule_url)),
+        "espn_team_news": cache.get(
+            "espn_team_news",
+            lambda: fetch_json(
+                session,
+                news_url,
+                params={"team": config.team_id, "limit": ESPN_NEWS_FETCH_LIMIT},
+            ),
+        ),
+        "espn_league_news": cache.get(
+            "espn_league_news",
+            lambda: fetch_json(
+                session, news_url, params={"limit": ESPN_NEWS_FETCH_LIMIT}
+            ),
+        ),
+        "bbc_news": cache.get("bbc_news", lambda: fetch_headlines_xml(session)),
+        "bbc_team_news": None,
+        "league_months": [
+            cache.get(
+                f"league_{month}",
+                lambda month=month: fetch_json(
+                    session, config.scoreboard_url, params={"dates": month}
+                ),
+            )
+            for month in league_months(now)
+        ],
+    }
+    if config.bbc_team_slug:
+        team_feed = BBC_TEAM_FEED_URL_TEMPLATE.format(slug=config.bbc_team_slug)
+        extras["bbc_team_news"] = cache.get(
+            "bbc_team_news", lambda: fetch_headlines_xml(session, team_feed)
+        )
+    return extras
 
 
 # --------------------------------------------------------------------------
@@ -315,6 +433,78 @@ def _safe_int(value: Any) -> Optional[int]:
         return int(float(value))
     except (TypeError, ValueError):
         return None
+
+
+def _parse_utc(value: Optional[str]) -> Optional[datetime]:
+    """Parse an ESPN ISO8601 timestamp; None if missing or malformed."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _iso_z(value: datetime) -> str:
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _score(competitor: Optional[dict]) -> Optional[int]:
+    """The scoreboard endpoint gives scores as strings; the team schedule
+    endpoint gives {"value": 2.0, ...} objects."""
+    score = (competitor or {}).get("score")
+    if isinstance(score, dict):
+        score = score.get("value")
+    return _safe_int(score)
+
+
+def _team_name(competitor: Optional[dict]) -> str:
+    team = (competitor or {}).get("team") or {}
+    return team.get("displayName") or team.get("name") or "Unknown"
+
+
+def _state(competition: dict) -> str:
+    status_type = (competition.get("status") or {}).get("type") or {}
+    return status_type.get("state") or "pre"
+
+
+def match_events(competition: dict, team_id: str) -> list[dict]:
+    """Goals and red cards, in the order ESPN lists them.
+
+    `side` is who benefits from a goal: ESPN credits own goals to the team
+    they count for, while the named player belongs to the other one.
+    """
+    events = []
+    for detail in competition.get("details") or []:
+        if detail.get("shootout"):
+            continue
+        if detail.get("scoringPlay"):
+            if detail.get("ownGoal"):
+                kind = "own_goal"
+            elif detail.get("penaltyKick"):
+                kind = "penalty"
+            else:
+                kind = "goal"
+        elif detail.get("redCard"):
+            kind = "red_card"
+        else:
+            continue
+        players = detail.get("athletesInvolved") or [{}]
+        event_team_id = str((detail.get("team") or {}).get("id", ""))
+        events.append(
+            {
+                "kind": kind,
+                "clock": (detail.get("clock") or {}).get("displayValue") or "",
+                "player": players[0].get("displayName") or "",
+                "side": "team" if event_team_id == str(team_id) else "opponent",
+            }
+        )
+    return events
 
 
 def _find_team_competitor(
@@ -387,6 +577,7 @@ def classify_competition(competition: dict, team_id: str) -> dict:
                 "period": status.get("period"),
                 "status_detail": status_type.get("shortDetail")
                 or status_type.get("detail"),
+                "events": match_events(competition, team_id),
             },
         }
 
@@ -400,73 +591,180 @@ def classify_competition(competition: dict, team_id: str) -> dict:
             "team": _safe_int((team_competitor or {}).get("score")),
             "opponent": _safe_int((opponent_competitor or {}).get("score")),
         }
+        matchday["events"] = match_events(competition, team_id)
     else:
         matchday["kickoff_utc"] = competition.get("date") or ""
 
     return {"mode": "matchday", "matchday": matchday}
 
 
-def next_fixture_from_scoreboard_range(
-    range_data: Optional[dict], team_id: str, now: datetime
-) -> dict:
-    """Find the next upcoming fixture for team_id from a scoreboard response
-    covering a forward-looking date range (see fetch_upcoming_scoreboard).
-
-    Returns an idle-mode "next_fixture" payload; falls back to a placeholder
-    if the data is missing/empty or has no not-yet-started events.
-    """
-    placeholder = {"opponent": None, "kickoff_utc": None, "home_away": None}
-
-    if not range_data:
-        return placeholder
-
-    events = range_data.get("events") or []
-    upcoming = []
-    for event in events:
-        event_date_str = event.get("date")
-        if not event_date_str:
-            continue
-        try:
-            event_date = datetime.fromisoformat(
-                event_date_str.replace("Z", "+00:00")
-            )
-        except ValueError:
-            continue
-        if event_date <= now:
-            continue
-
+def team_matches(data: Optional[dict], team_id: str) -> list[dict]:
+    """Normalize a team-schedule (or scoreboard) response to this team's
+    matches, oldest first. `state` is ESPN's pre/in/post."""
+    matches = []
+    for event in (data or {}).get("events") or []:
         for competition in event.get("competitions") or []:
-            status_state = (
-                (competition.get("status") or {}).get("type") or {}
-            ).get("state")
-            if status_state != "pre":
-                continue
-
-            competitors = competition.get("competitors") or []
-            team_competitor, opponent_competitor = _find_team_competitor(
-                competitors, team_id
+            team, opponent = _find_team_competitor(
+                competition.get("competitors") or [], team_id
             )
-            if team_competitor is None:
+            kickoff = event.get("date")
+            if team is None or _parse_utc(kickoff) is None:
                 continue
-            upcoming.append(
-                (
-                    event_date,
-                    {
-                        "opponent": (opponent_competitor or {})
-                        .get("team", {})
-                        .get("displayName")
-                        or "Unknown",
-                        "kickoff_utc": event_date_str,
-                        "home_away": team_competitor.get("homeAway", "unknown"),
-                    },
-                )
+            league = event.get("league") or {}
+            opponent_name = _team_name(opponent)
+            matches.append(
+                {
+                    "opponent": opponent_name,
+                    "opponent_abbreviation": ((opponent or {}).get("team") or {}).get(
+                        "abbreviation"
+                    )
+                    or opponent_name[:3].upper(),
+                    "home_away": team.get("homeAway", "unknown"),
+                    "kickoff_utc": kickoff,
+                    "competition": league.get("shortName") or league.get("name") or "",
+                    "competition_slug": league.get("slug") or "",
+                    "venue": (competition.get("venue") or {}).get("fullName") or "",
+                    "state": _state(competition),
+                    "score": {"team": _score(team), "opponent": _score(opponent)},
+                }
             )
+    matches.sort(key=lambda match: _parse_utc(match["kickoff_utc"]))
+    return matches
 
-    if not upcoming:
-        return placeholder
 
-    upcoming.sort(key=lambda pair: pair[0])
-    return upcoming[0][1]
+def upcoming_fixtures(
+    fixtures_data: Optional[dict],
+    team_id: str,
+    now: datetime,
+    limit: int = FIXTURES_LIMIT,
+) -> list[dict]:
+    """This team's not-yet-started matches, soonest first."""
+    keys = (
+        "opponent", "opponent_abbreviation", "home_away", "kickoff_utc",
+        "competition", "venue",
+    )
+    return [
+        {key: match[key] for key in keys}
+        for match in team_matches(fixtures_data, team_id)
+        if match["state"] == "pre" and _parse_utc(match["kickoff_utc"]) > now
+    ][:limit]
+
+
+def recent_results(
+    results_data: Optional[dict], team_id: str, limit: int = RESULTS_LIMIT
+) -> list[dict]:
+    """This team's finished matches, most recent first. Matches without a
+    score (postponed, abandoned) are skipped."""
+    keys = (
+        "opponent", "opponent_abbreviation", "home_away", "kickoff_utc",
+        "competition", "venue", "score",
+    )
+    results = [
+        {key: match[key] for key in keys}
+        for match in team_matches(results_data, team_id)
+        if match["state"] == "post" and None not in match["score"].values()
+    ]
+    return results[::-1][:limit]
+
+
+def next_fixture(fixtures_data: Optional[dict], team_id: str, now: datetime) -> dict:
+    """Idle mode's next_fixture payload; all-None if nothing is scheduled."""
+    fixtures = upcoming_fixtures(fixtures_data, team_id, now, limit=1)
+    keys = ("opponent", "kickoff_utc", "home_away")
+    if not fixtures:
+        return dict.fromkeys(keys)
+    return {key: fixtures[0][key] for key in keys}
+
+
+def current_competition_slug(
+    fixtures_data: Optional[dict],
+    results_data: Optional[dict],
+    team_id: str,
+    now: datetime,
+    local_tz: Any = timezone.utc,
+) -> Optional[str]:
+    """ESPN slug of the competition this team is playing in today, if any.
+
+    The configured league's scoreboard never lists cup or European matches,
+    so run_once uses this to pick which scoreboard to read instead.
+    """
+    for data in (fixtures_data, results_data):
+        for match in team_matches(data, team_id):
+            kickoff = _parse_utc(match["kickoff_utc"])
+            in_progress = timedelta(0) <= now - kickoff <= MATCH_WINDOW
+            if not in_progress and not _is_on_date(match["kickoff_utc"], now, local_tz):
+                continue
+            # The slug comes from a remote payload and goes into a URL path.
+            if re.fullmatch(r"[a-z0-9._-]+", match["competition_slug"]):
+                return match["competition_slug"]
+    return None
+
+
+# --------------------------------------------------------------------------
+# League matches and form
+# --------------------------------------------------------------------------
+
+
+def league_matches(months: list[Optional[dict]], team_id: str) -> list[dict]:
+    """Every match in the given scoreboard responses, oldest first."""
+    matches: dict[str, dict] = {}
+    for data in months:
+        for event in (data or {}).get("events") or []:
+            competition = (event.get("competitions") or [{}])[0]
+            sides = {
+                competitor.get("homeAway"): competitor
+                for competitor in competition.get("competitors") or []
+            }
+            if _parse_utc(event.get("date")) is None or not {"home", "away"} <= set(sides):
+                continue
+            state = _state(competition)
+            home, away = sides["home"], sides["away"]
+            ids = [str((side.get("team") or {}).get("id", "")) for side in (home, away)]
+            status_type = (competition.get("status") or {}).get("type") or {}
+            matches[str(event.get("id") or f"{event['date']}-{ids}")] = {
+                "home_id": ids[0],
+                "away_id": ids[1],
+                "home": _team_name(home),
+                "away": _team_name(away),
+                # ESPN reports "0" for matches that haven't kicked off.
+                "home_score": None if state == "pre" else _score(home),
+                "away_score": None if state == "pre" else _score(away),
+                "kickoff_utc": event["date"],
+                "state": state,
+                "completed": bool(status_type.get("completed")),
+                "status_detail": status_type.get("shortDetail") or "",
+                "is_team": str(team_id) in ids,
+            }
+    return sorted(matches.values(), key=lambda match: _parse_utc(match["kickoff_utc"]))
+
+
+def form_by_team_id(matches: list[dict], length: int = FORM_LENGTH) -> dict[str, str]:
+    """Last `length` league results per team id, oldest to newest ("WWDLW")."""
+    form: dict[str, str] = {}
+    for match in matches:
+        home, away = match["home_score"], match["away_score"]
+        if not match["completed"] or home is None or away is None:
+            continue
+        home_result = "W" if home > away else "L" if home < away else "D"
+        away_result = {"W": "L", "L": "W", "D": "D"}[home_result]
+        form[match["home_id"]] = form.get(match["home_id"], "") + home_result
+        form[match["away_id"]] = form.get(match["away_id"], "") + away_result
+    return {team: results[-length:] for team, results in form.items()}
+
+
+def league_scores(matches: list[dict], now: datetime) -> list[dict]:
+    """The recent/upcoming slice of league_matches, for display."""
+    earliest = now - timedelta(days=LEAGUE_SCORES_PAST_DAYS)
+    latest = now + timedelta(days=LEAGUE_SCORES_FUTURE_DAYS)
+    keys = (
+        "home", "away", "home_score", "away_score", "kickoff_utc", "state",
+        "status_detail", "is_team",
+    )
+    return [
+        {key: match[key] for key in keys}
+        for match in matches
+        if earliest <= _parse_utc(match["kickoff_utc"]) <= latest
+    ]
 
 
 def _standings_entries(standings_data: Optional[dict]) -> list[dict]:
@@ -498,7 +796,9 @@ def _standings_entries(standings_data: Optional[dict]) -> list[dict]:
     return entries
 
 
-def _row_from_entry(entry: dict, index: int, team_id: str) -> dict:
+def _row_from_entry(
+    entry: dict, index: int, team_id: str, form: Optional[dict[str, str]] = None
+) -> dict:
     """Shared by table_slice_from_standings and full_table_from_standings -
     the only difference between them is which entries they pass in here."""
     team = entry.get("team") or {}
@@ -515,8 +815,17 @@ def _row_from_entry(entry: dict, index: int, team_id: str) -> dict:
         "abbreviation": team.get("abbreviation") or display_name[:3].upper(),
         "position": _safe_int(stats.get("rank")) or (index + 1),
         "played": _safe_int(stats.get("gamesPlayed")),
+        "wins": _safe_int(stats.get("wins")),
+        "draws": _safe_int(stats.get("ties")),
+        "losses": _safe_int(stats.get("losses")),
+        "goals_for": _safe_int(stats.get("pointsFor")),
+        "goals_against": _safe_int(stats.get("pointsAgainst")),
         "points": _safe_int(stats.get("points")),
         "goal_difference": _safe_int(stats.get("pointDifferential")),
+        # What this position currently earns, e.g. "Champions League" or
+        # "Relegation"; "" for mid-table.
+        "zone": (entry.get("note") or {}).get("description") or "",
+        "form": (form or {}).get(str(team.get("id") or ""), ""),
         "is_team": str((team.get("id") or "")) == str(team_id),
     }
 
@@ -555,7 +864,9 @@ def table_slice_from_standings(
 
 
 def full_table_from_standings(
-    standings_data: Optional[dict], team_id: str
+    standings_data: Optional[dict],
+    team_id: str,
+    form: Optional[dict[str, str]] = None,
 ) -> list[dict]:
     """Return every team's standings row, sorted by position - no windowing.
 
@@ -567,7 +878,8 @@ def full_table_from_standings(
     """
     entries = _standings_entries(standings_data)
     return [
-        _row_from_entry(entry, index, team_id) for index, entry in enumerate(entries)
+        _row_from_entry(entry, index, team_id, form)
+        for index, entry in enumerate(entries)
     ]
 
 
@@ -609,21 +921,111 @@ def headlines_from_rss(
     return (team_titles + other_titles)[:limit]
 
 
+def _clean(text: Optional[str]) -> str:
+    """Flatten feed text to one plain line: no markup, entities, or control
+    characters (consumers print this straight to a terminal)."""
+    text = html.unescape(re.sub(r"<[^>]+>", " ", text or ""))
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    return " ".join(text.split())
+
+
+def _http_url(url: Optional[str]) -> str:
+    """Drop tracking params, and anything that isn't a web link."""
+    url = (url or "").strip().split("?", 1)[0]
+    return url if re.fullmatch(r"https?://[!-~]+", url) else ""
+
+
+def news_from_espn(data: Optional[dict], is_team: bool) -> list[dict]:
+    items = []
+    for article in (data or {}).get("articles") or []:
+        title = _clean(article.get("headline"))
+        # "Media" entries are video clips, not something to read.
+        if not title or article.get("type") == "Media":
+            continue
+        published = _parse_utc(article.get("published"))
+        web = (article.get("links") or {}).get("web") or {}
+        items.append(
+            {
+                "title": title,
+                "summary": _clean(article.get("description")),
+                "url": _http_url(web.get("href")),
+                "source": "ESPN",
+                "published": _iso_z(published) if published else "",
+                "is_team": is_team,
+            }
+        )
+    return items
+
+
+def news_from_rss(xml_text: Optional[str], is_team: bool) -> list[dict]:
+    if not xml_text:
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        log.error("could not parse RSS feed XML")
+        return []
+
+    items = []
+    for item in root.findall("./channel/item"):
+        title = _clean(item.findtext("title"))
+        if not title:
+            continue
+        try:
+            published = _iso_z(parsedate_to_datetime(item.findtext("pubDate") or ""))
+        except (TypeError, ValueError):
+            published = ""
+        items.append(
+            {
+                "title": title,
+                "summary": _clean(item.findtext("description")),
+                "url": _http_url(item.findtext("link")),
+                "source": "BBC",
+                "published": published,
+                "is_team": is_team,
+            }
+        )
+    return items
+
+
+def merge_news(
+    items: list[dict], team_name: Optional[str] = None, limit: int = NEWS_LIMIT
+) -> list[dict]:
+    """Dedupe and sort newest first, keeping up to `limit` team stories and
+    `limit` general ones — separately, so a busy general feed can't push the
+    team's stories out.
+
+    The same story often appears in both a team feed and a general one; the
+    merged item counts as team news if either copy does, or if its title
+    names the team.
+    """
+    merged: dict[str, dict] = {}
+    for item in items:
+        key = item["url"] or item["title"].lower()
+        named = bool(team_name) and team_name.lower() in item["title"].lower()
+        is_team = item["is_team"] or named
+        if key in merged:
+            merged[key]["is_team"] = merged[key]["is_team"] or is_team
+        else:
+            merged[key] = {**item, "is_team": is_team}
+    newest = sorted(merged.values(), key=lambda item: item["published"], reverse=True)
+    team = [item for item in newest if item["is_team"]][:limit]
+    general = [item for item in newest if not item["is_team"]][:limit]
+    return sorted(team + general, key=lambda item: item["published"], reverse=True)
+
+
 def _is_on_date(date_str: Optional[str], now: datetime, local_tz: Any) -> bool:
     """True if `date_str` (an ESPN ISO8601 UTC timestamp) falls on the same
     calendar date as `now` when both are viewed in `local_tz`."""
-    if not date_str:
-        return False
-    try:
-        date = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-    except ValueError:
+    date = _parse_utc(date_str)
+    if date is None:
         return False
     return date.astimezone(local_tz).date() == now.astimezone(local_tz).date()
 
 
 def determine_mode(
     scoreboard_data: Optional[dict],
-    upcoming_scoreboard_data: Optional[dict] = None,
+    fixtures_data: Optional[dict] = None,
     standings_data: Optional[dict] = None,
     headlines_xml: Optional[str] = None,
     team_id: str = DEFAULT_TEAM_ID,
@@ -638,10 +1040,8 @@ def determine_mode(
     (not read from global config) so this stays testable without env setup —
     callers wire in the configured team's id (see Config/load_config).
 
-    `upcoming_scoreboard_data`, `standings_data`, and `headlines_xml`, when
-    provided, are only consulted for idle mode's next_fixture/table/
-    headlines respectively — see fetch_upcoming_scoreboard, fetch_standings,
-    and fetch_headlines_xml.
+    `fixtures_data`, `standings_data`, and `headlines_xml`, when provided, are
+    only consulted for idle mode's next_fixture/table/headlines respectively.
 
     ESPN's scoreboard response (with no `dates` param) covers the current
     matchweek, not literally "today" — it can include a team's fixture days
@@ -672,9 +1072,7 @@ def determine_mode(
     return {
         "mode": "idle",
         "idle": {
-            "next_fixture": next_fixture_from_scoreboard_range(
-                upcoming_scoreboard_data, team_id, now
-            ),
+            "next_fixture": next_fixture(fixtures_data, team_id, now),
             "table": table,
             "full_table": full_table_from_standings(standings_data, team_id),
             "headlines": headlines_from_rss(
@@ -689,11 +1087,37 @@ def determine_mode(
 # --------------------------------------------------------------------------
 
 
-def build_ticker_document(mode_result: dict) -> dict:
-    document = dict(mode_result)
-    document["generated_at"] = (
-        datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
+    """The mode-independent part of ticker.json. Pure function; any missing
+    source just leaves its section empty."""
+    matches = league_matches(extras.get("league_months") or [], team_id)
+    table = full_table_from_standings(
+        extras.get("standings"), team_id, form_by_team_id(matches)
     )
+    team_name = next((row["team"] for row in table if row["is_team"]), None) or (
+        (extras.get("fixtures") or {}).get("team") or {}
+    ).get("displayName")
+
+    return {
+        "team": team_name or "",
+        "league": (extras.get("standings") or {}).get("name") or "",
+        "standings": table,
+        "fixtures": upcoming_fixtures(extras.get("fixtures"), team_id, now),
+        "results": recent_results(extras.get("results"), team_id),
+        "league_matches": league_scores(matches, now),
+        "news": merge_news(
+            news_from_rss(extras.get("bbc_team_news"), is_team=True)
+            + news_from_espn(extras.get("espn_team_news"), is_team=True)
+            + news_from_rss(extras.get("bbc_news"), is_team=False)
+            + news_from_espn(extras.get("espn_league_news"), is_team=False),
+            team_name=team_name,
+        ),
+    }
+
+
+def build_ticker_document(mode_result: dict, sections: Optional[dict] = None) -> dict:
+    document = {**mode_result, **(sections or {})}
+    document["generated_at"] = _iso_z(datetime.now(timezone.utc))
     return document
 
 
@@ -701,8 +1125,11 @@ def write_ticker_json(document: dict, path: str = DEFAULT_TICKER_JSON_PATH) -> N
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(document, f, indent=2)
+    # Written aside and renamed so a reader never sees a half-written file.
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(document, f, indent=2, ensure_ascii=False)
+    os.replace(tmp_path, path)
     log.info("wrote %s (mode=%s)", path, document.get("mode"))
 
 
@@ -725,32 +1152,35 @@ def install_signal_handlers() -> None:
     signal.signal(signal.SIGINT, _handle_shutdown_signal)
 
 
-def run_once(session: requests.Session, config: Config) -> dict:
+def run_once(
+    session: requests.Session, config: Config, cache: Optional[ExtrasCache] = None
+) -> dict:
     """A single fetch-detect-write cycle."""
-    scoreboard_data = fetch_scoreboard(session, config.scoreboard_url)
+    now = datetime.now(timezone.utc)
+    extras = fetch_extras(session, config, cache or ExtrasCache(), now)
+
+    scoreboard_url = config.scoreboard_url
+    slug = current_competition_slug(
+        extras["fixtures"], extras["results"], config.team_id, now, config.local_tz
+    )
+    if slug and slug != config.league:
+        log.info("today's match is in %s, not %s", slug, config.league)
+        scoreboard_url = SCOREBOARD_URL_TEMPLATE.format(league=slug)
 
     mode_result = determine_mode(
-        scoreboard_data, team_id=config.team_id, local_tz=config.local_tz
+        fetch_scoreboard(session, scoreboard_url),
+        fixtures_data=extras["fixtures"],
+        standings_data=extras["standings"],
+        headlines_xml=extras["bbc_news"],
+        team_id=config.team_id,
+        now=now,
+        local_tz=config.local_tz,
     )
-
-    # Only bother fetching next-fixture/table/headlines data if we actually
-    # landed on idle mode.
-    if mode_result["mode"] == "idle":
-        upcoming_data = fetch_upcoming_scoreboard(session, config.scoreboard_url)
-        standings_data = fetch_standings(session, config.standings_url)
-        headlines_xml = fetch_headlines_xml(session)
-        mode_result = determine_mode(
-            scoreboard_data,
-            upcoming_scoreboard_data=upcoming_data,
-            standings_data=standings_data,
-            headlines_xml=headlines_xml,
-            team_id=config.team_id,
-            local_tz=config.local_tz,
-        )
-
     log.info("mode determined: %s", mode_result["mode"])
 
-    document = build_ticker_document(mode_result)
+    document = build_ticker_document(
+        mode_result, build_sections(extras, config.team_id, now)
+    )
     write_ticker_json(document, path=config.ticker_json_path)
     return document
 
@@ -781,11 +1211,12 @@ def run_loop() -> None:
     install_signal_handlers()
 
     session = make_session()
+    cache = ExtrasCache()
     backoff = INITIAL_BACKOFF_SECONDS
 
     while not _shutdown_event.is_set():
         try:
-            document = run_once(session, config)
+            document = run_once(session, config, cache)
         except Exception as exc:
             log.exception("cycle failed unexpectedly; retrying in %ss", backoff)
             push_kuma_heartbeat(

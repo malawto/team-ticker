@@ -1,21 +1,39 @@
+import json
 import os
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from poller import (
+    EXTRAS_MAX_STALE_SECONDS,
+    EXTRAS_TTL_SECONDS,
     POLL_INTERVAL_BY_MODE,
     POLL_INTERVAL_IDLE,
     POLL_INTERVAL_LIVE,
     POLL_INTERVAL_MATCHDAY,
+    ExtrasCache,
     _run_once_requested,
+    build_sections,
     build_ticker_document,
+    current_competition_slug,
     determine_mode,
+    form_by_team_id,
     full_table_from_standings,
     headlines_from_rss,
+    league_matches,
+    league_months,
+    league_scores,
     make_session,
+    match_events,
+    merge_news,
+    news_from_espn,
+    news_from_rss,
     push_kuma_heartbeat,
+    recent_results,
     table_slice_from_standings,
+    upcoming_fixtures,
+    write_ticker_json,
 )
 
 LIVERPOOL = {
@@ -225,7 +243,7 @@ class DetermineModeTests(unittest.TestCase):
         }
         now = datetime(2026, 8, 27, tzinfo=timezone.utc)
 
-        result = determine_mode(scoreboard, upcoming_scoreboard_data=upcoming, now=now)
+        result = determine_mode(scoreboard, fixtures_data=upcoming, now=now)
 
         self.assertEqual(result["mode"], "idle")
         next_fixture = result["idle"]["next_fixture"]
@@ -233,8 +251,8 @@ class DetermineModeTests(unittest.TestCase):
         self.assertEqual(next_fixture["kickoff_utc"], "2026-08-30T14:00Z")
         self.assertEqual(next_fixture["home_away"], "home")
 
-    def test_idle_with_no_upcoming_scoreboard_data(self):
-        result = determine_mode({"events": []}, upcoming_scoreboard_data=None)
+    def test_idle_with_no_fixtures_data(self):
+        result = determine_mode({"events": []}, fixtures_data=None)
 
         self.assertEqual(result["mode"], "idle")
         self.assertIsNone(result["idle"]["next_fixture"]["opponent"])
@@ -259,7 +277,7 @@ class DetermineModeTests(unittest.TestCase):
         }
         now = datetime(2026, 8, 27, tzinfo=timezone.utc)
 
-        result = determine_mode(scoreboard, upcoming_scoreboard_data=upcoming, now=now)
+        result = determine_mode(scoreboard, fixtures_data=upcoming, now=now)
 
         self.assertEqual(result["mode"], "idle")
         self.assertIsNone(result["idle"]["next_fixture"]["opponent"])
@@ -299,7 +317,7 @@ class DetermineModeTests(unittest.TestCase):
         }
         now = datetime(2026, 8, 27, 12, tzinfo=timezone.utc)
 
-        result = determine_mode(scoreboard, upcoming_scoreboard_data=upcoming, now=now)
+        result = determine_mode(scoreboard, fixtures_data=upcoming, now=now)
 
         next_fixture = result["idle"]["next_fixture"]
         self.assertEqual(next_fixture["opponent"], "Manchester City")
@@ -661,6 +679,226 @@ class MakeSessionTests(unittest.TestCase):
         session = make_session()
         adapter = session.get_adapter("https://example.com")
         self.assertFalse(adapter.max_retries.status_forcelist)
+
+
+NOW = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+
+
+def _event(date, home, away, state="pre", score=(None, None), slug="eng.1",
+           schedule_scores=False):
+    def wrap(value):
+        if value is None:
+            return None
+        return {"value": float(value)} if schedule_scores else str(value)
+
+    return {
+        "id": f"{date}{home['id']}",
+        "date": date,
+        "league": {"slug": slug, "shortName": slug.upper()},
+        "competitions": [
+            {
+                "date": date,
+                "status": {"type": {"state": state, "completed": state == "post"}},
+                "competitors": [
+                    {"homeAway": "home", "team": home, "score": wrap(score[0])},
+                    {"homeAway": "away", "team": away, "score": wrap(score[1])},
+                ],
+            }
+        ],
+    }
+
+
+class FixturesAndResultsTests(unittest.TestCase):
+    def test_fixtures_are_sorted_and_exclude_started_matches(self):
+        data = {"events": [
+            _event("2027-01-09T17:15Z", EVERTON, LIVERPOOL, slug="eng.fa"),
+            _event("2026-12-26T17:30Z", LIVERPOOL, ARSENAL),
+            _event("2026-12-21T11:00Z", LIVERPOOL, MAN_CITY),
+        ]}
+        fixtures = upcoming_fixtures(data, "364", NOW)
+
+        self.assertEqual([f["opponent"] for f in fixtures], ["Arsenal", "Everton"])
+        self.assertEqual(fixtures[1]["home_away"], "away")
+        self.assertEqual(fixtures[1]["competition"], "ENG.FA")
+
+    def test_results_are_newest_first_and_read_object_scores(self):
+        data = {"events": [
+            _event("2026-12-12T15:00Z", LIVERPOOL, EVERTON, "post", (0, 0), schedule_scores=True),
+            _event("2026-12-19T15:00Z", ARSENAL, LIVERPOOL, "post", (1, 2), schedule_scores=True),
+        ]}
+        results = recent_results(data, "364")
+
+        self.assertEqual([r["opponent"] for r in results], ["Arsenal", "Everton"])
+        self.assertEqual(results[0]["score"], {"team": 2, "opponent": 1})
+
+    def test_results_skip_matches_without_a_score(self):
+        data = {"events": [_event("2026-12-12T15:00Z", LIVERPOOL, EVERTON, "post")]}
+        self.assertEqual(recent_results(data, "364"), [])
+
+    def test_missing_data(self):
+        self.assertEqual(upcoming_fixtures(None, "364", NOW), [])
+        self.assertEqual(recent_results({}, "364"), [])
+
+
+class CurrentCompetitionSlugTests(unittest.TestCase):
+    def _slug(self, date, now=NOW, slug="eng.fa"):
+        data = {"events": [_event(date, LIVERPOOL, ARSENAL, slug=slug)]}
+        return current_competition_slug(data, None, "364", now)
+
+    def test_finds_todays_cup_match(self):
+        self.assertEqual(self._slug("2026-12-21T20:00Z"), "eng.fa")
+
+    def test_none_when_no_match_today(self):
+        self.assertIsNone(self._slug("2026-12-26T17:30Z"))
+
+    def test_still_current_when_match_runs_past_midnight(self):
+        after_midnight = datetime(2026, 12, 22, 0, 30, tzinfo=timezone.utc)
+        self.assertEqual(self._slug("2026-12-21T23:00Z", now=after_midnight), "eng.fa")
+
+    def test_rejects_slug_unsafe_for_a_url(self):
+        self.assertIsNone(self._slug("2026-12-21T20:00Z", slug="../evil"))
+
+
+class LeagueMatchesTests(unittest.TestCase):
+    def setUp(self):
+        self.matches = league_matches(
+            [
+                {"events": [
+                    _event("2026-12-19T15:00Z", LIVERPOOL, EVERTON, "post", (2, 1)),
+                    _event("2026-12-26T15:00Z", ARSENAL, LIVERPOOL, "pre", (0, 0)),
+                ]},
+                None,
+                {"events": [_event("2026-11-19T15:00Z", EVERTON, LIVERPOOL, "post", (1, 1))]},
+            ],
+            "364",
+        )
+
+    def test_form_is_oldest_to_newest_and_ignores_unplayed(self):
+        form = form_by_team_id(self.matches)
+        self.assertEqual(form, {"364": "DW", "368": "DL"})
+
+    def test_form_is_capped(self):
+        self.assertEqual(form_by_team_id(self.matches, length=1)["364"], "W")
+
+    def test_scores_window_and_unplayed_scores_are_null(self):
+        scores = league_scores(self.matches, NOW)
+        self.assertEqual([m["kickoff_utc"][:10] for m in scores], ["2026-12-19", "2026-12-26"])
+        self.assertIsNone(scores[1]["home_score"])
+        self.assertTrue(scores[0]["is_team"])
+
+    def test_league_months_span_year_boundary(self):
+        now = datetime(2026, 12, 28, tzinfo=timezone.utc)
+        self.assertEqual(league_months(now), ["202611", "202612", "202701"])
+
+
+class MatchEventsTests(unittest.TestCase):
+    def test_keeps_goals_and_reds_only(self):
+        def detail(team, **flags):
+            return {"team": {"id": team}, "clock": {"displayValue": "10'"},
+                    "athletesInvolved": [{"displayName": "Player"}], **flags}
+
+        events = match_events({"details": [
+            detail("364", scoringPlay=True),
+            detail("368", yellowCard=True),
+            detail("364", scoringPlay=True, ownGoal=True),
+            detail("368", redCard=True),
+            detail("364", scoringPlay=True, shootout=True),
+        ]}, "364")
+
+        self.assertEqual(
+            [(e["kind"], e["side"]) for e in events],
+            [("goal", "team"), ("own_goal", "team"), ("red_card", "opponent")],
+        )
+
+    def test_missing_details(self):
+        self.assertEqual(match_events({}, "364"), [])
+
+
+class NewsTests(unittest.TestCase):
+    RSS = (
+        "<rss><channel><item><title>Reds &amp;amp; Blues</title>"
+        "<description>&lt;b&gt;Bold&lt;/b&gt; text</description>"
+        "<link>https://bbc.example/a?at_medium=RSS</link>"
+        "<pubDate>Mon, 21 Dec 2026 12:01:07 GMT</pubDate></item></channel></rss>"
+    )
+
+    def test_rss_item_is_normalized(self):
+        self.assertEqual(news_from_rss(self.RSS, is_team=True), [{
+            "title": "Reds & Blues", "summary": "Bold text",
+            "url": "https://bbc.example/a", "source": "BBC",
+            "published": "2026-12-21T12:01:07Z", "is_team": True,
+        }])
+
+    def test_malformed_rss(self):
+        self.assertEqual(news_from_rss("nope", is_team=False), [])
+        self.assertEqual(news_from_rss(None, is_team=False), [])
+
+    def test_espn_skips_videos_and_strips_escapes_and_odd_urls(self):
+        news = news_from_espn({"articles": [
+            {"headline": "Clip", "type": "Media"},
+            {"headline": "Bad\x1b[31m title", "type": "Story",
+             "links": {"web": {"href": "file:///etc/passwd"}}},
+        ]}, is_team=False)
+
+        self.assertEqual(len(news), 1)
+        self.assertNotIn("\x1b", news[0]["title"])
+        self.assertEqual(news[0]["url"], "")
+
+    def _item(self, title, published, url="", is_team=False):
+        return {"title": title, "summary": "", "url": url, "source": "BBC",
+                "published": published, "is_team": is_team}
+
+    def test_merge_dedupes_sorts_and_flags_team(self):
+        merged = merge_news([
+            self._item("Old", "2026-12-01T00:00:00Z", "https://x/1"),
+            self._item("Old", "2026-12-01T00:00:00Z", "https://x/1", is_team=True),
+            self._item("Liverpool win", "2026-12-02T00:00:00Z", "https://x/2"),
+        ], team_name="Liverpool")
+
+        self.assertEqual([m["title"] for m in merged], ["Liverpool win", "Old"])
+        self.assertTrue(all(m["is_team"] for m in merged))
+
+    def test_general_news_cannot_crowd_out_team_news(self):
+        items = [self._item(f"G{i}", f"2026-12-2{i}T00:00:00Z") for i in range(5)]
+        items.append(self._item("Team", "2026-12-01T00:00:00Z", is_team=True))
+        merged = merge_news(items, limit=2)
+        self.assertEqual([m["title"] for m in merged], ["G4", "G3", "Team"])
+
+
+class ExtrasCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.time = 0.0
+        self.cache = ExtrasCache(clock=lambda: self.time)
+
+    def test_fetches_once_within_ttl(self):
+        fetch = mock.Mock(return_value={"a": 1})
+        self.cache.get("k", fetch)
+        self.cache.get("k", fetch)
+        fetch.assert_called_once()
+
+    def test_failed_refresh_reuses_last_good_copy_until_too_old(self):
+        self.cache.get("k", lambda: "good")
+        self.time = EXTRAS_TTL_SECONDS + 1
+        self.assertEqual(self.cache.get("k", lambda: None), "good")
+        self.time = EXTRAS_MAX_STALE_SECONDS + 1
+        self.assertIsNone(self.cache.get("k", lambda: None))
+
+
+class DocumentTests(unittest.TestCase):
+    def test_sections_degrade_to_empty_when_every_source_is_down(self):
+        sections = build_sections({}, "364", NOW)
+        self.assertEqual(sections["standings"], [])
+        self.assertEqual(sections["news"], [])
+        self.assertEqual(sections["team"], "")
+
+    def test_write_replaces_file_and_leaves_no_temp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "ticker.json")
+            write_ticker_json({"mode": "idle"}, path)
+            write_ticker_json({"mode": "live"}, path)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"mode": "live"})
+            self.assertEqual(os.listdir(folder), ["ticker.json"])
 
 
 if __name__ == "__main__":

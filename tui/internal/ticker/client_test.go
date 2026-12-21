@@ -36,6 +36,11 @@ func TestFetch_Idle(t *testing.T) {
 	if got := *doc.Idle.NextFixture.Opponent; got != "Nottingham Forest" {
 		t.Errorf("NextFixture.Opponent = %q", got)
 	}
+	// An older backend only sends the idle payload; it should still fill in
+	// the sections the UI renders from.
+	if len(doc.Standings) != 1 || len(doc.News) != 1 || len(doc.Fixtures) != 1 {
+		t.Errorf("sections not filled from idle: %+v", doc)
+	}
 	if len(doc.Idle.FullTable) != 1 || !doc.Idle.FullTable[0].IsTeam {
 		t.Errorf("FullTable = %+v", doc.Idle.FullTable)
 	}
