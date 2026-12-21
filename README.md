@@ -111,7 +111,9 @@ knowledge:
   derived values are wrong (save percentage `.007`, draws `0`), so the poller
   computes percentages from the underlying counts instead.
 - **Player stats on the team roster are league-only**; the roster endpoint
-  rejects `all` as the league slug.
+  rejects `all` as the league slug. It also lacks minutes played, so the
+  poller fetches `.../seasons/<year>/types/<type>/athletes/<id>/statistics`
+  on the same host for each player who has appeared, at most hourly.
 - **Own goals are credited to the team they count for**, while the player
   named belongs to the other side.
 - **A claimed `curl`-vs-`requests` blocking difference did not reproduce.**
@@ -204,7 +206,7 @@ if its source is unavailable. `idle` also carries `table`, `full_table` and
   ],
   "players": [
     { "name": "Alexander Isak", "jersey": "9", "position": "F", "appearances": 15,
-      "starts": 15, "goals": 7, "assists": 0, "shots": 42, "shots_on_target": 18,
+      "starts": 15, "minutes": 1236, "goals": 7, "assists": 0, "shots": 42, "shots_on_target": 18,
       "yellow_cards": 1, "red_cards": 0, "saves": 0 }
   ],
   "leaders": {
@@ -260,7 +262,7 @@ running backend and refreshes itself every minute.
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions |
 | 5 Scores | League matches from the last 8 days and next 10, opening at today |
-| 6 Stats | Team season stats, the squad's league stats (`s` changes the sort), and the league's top scorers and assists |
+| 6 Stats | Team season stats, the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined), and the league's top scorers and assists |
 
 During and after a match, Overview also shows both teams' match stats
 (possession, shots, corners, passing, cards) under the score.

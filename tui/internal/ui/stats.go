@@ -4,22 +4,33 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/mikelawton/team-ticker-view/internal/ticker"
 )
 
-// playerSort is a column the squad table can be ordered by.
+// playerSort is a column the squad table can be ordered by. columns are
+// the headers highlighted while it's in use.
 type playerSort struct {
-	name string
-	key  func(ticker.Player) int
+	name    string
+	columns []string
+	key     func(ticker.Player) int
 }
 
 var playerSorts = []playerSort{
-	{"apps", func(p ticker.Player) int { return p.Appearances }},
-	{"goals", func(p ticker.Player) int { return p.Goals }},
-	{"assists", func(p ticker.Player) int { return p.Assists }},
-	{"shots", func(p ticker.Player) int { return p.Shots }},
-	{"cards", func(p ticker.Player) int { return p.YellowCards + 2*p.RedCards }},
+	{"apps", []string{"Apps"}, func(p ticker.Player) int { return p.Appearances }},
+	{"minutes", []string{"Min"}, func(p ticker.Player) int { return deref(p.Minutes) }},
+	{"goals", []string{"G"}, func(p ticker.Player) int { return p.Goals }},
+	{"assists", []string{"A"}, func(p ticker.Player) int { return p.Assists }},
+	{"shots", []string{"Sh"}, func(p ticker.Player) int { return p.Shots }},
+	{"cards", []string{"YC", "RC"}, func(p ticker.Player) int { return p.YellowCards + 2*p.RedCards }},
+}
+
+func deref(n *int) int {
+	if n == nil {
+		return 0
+	}
+	return *n
 }
 
 // statsLines is the stats tab: season numbers, the squad, and league leaders.
@@ -78,29 +89,59 @@ func squadLines(players []ticker.Player, width, sortBy int) []string {
 		return cmp.Or(cmp.Compare(key(b), key(a)), cmp.Compare(b.Appearances, a.Appearances))
 	})
 
-	wide := width >= 72
-	columns := func(apps, starts, g, a, sh, sot, yc, rc, sv string) string {
-		line := padLeft(apps, 5) + padLeft(starts, 4) + padLeft(g, 4) + padLeft(a, 4)
-		if wide {
-			line += padLeft(sh, 5) + padLeft(sot, 5)
-		}
-		line += padLeft(yc, 4) + padLeft(rc, 4)
-		if wide {
-			line += padLeft(sv, 5)
-		}
-		return line
+	// A squad column: header, width, and the value for one player.
+	type column struct {
+		header string
+		width  int
+		wide   bool // shown only when there's room
+		value  func(ticker.Player) string
 	}
-	header := columns("Apps", "St", "G", "A", "Sh", "SoT", "YC", "RC", "Sv")
-	nameWidth := min(24, max(6, width-8-len(header)))
+	all := []column{
+		{"Apps", 5, false, func(p ticker.Player) string { return fmt.Sprint(p.Appearances) }},
+		{"St", 4, false, func(p ticker.Player) string { return fmt.Sprint(p.Starts) }},
+		{"Min", 6, false, func(p ticker.Player) string {
+			if p.Minutes == nil {
+				return "–"
+			}
+			return fmt.Sprint(*p.Minutes)
+		}},
+		{"G", 4, false, func(p ticker.Player) string { return fmt.Sprint(p.Goals) }},
+		{"A", 4, false, func(p ticker.Player) string { return fmt.Sprint(p.Assists) }},
+		{"Sh", 5, true, func(p ticker.Player) string { return fmt.Sprint(p.Shots) }},
+		{"SoT", 5, true, func(p ticker.Player) string { return fmt.Sprint(p.ShotsOnTarget) }},
+		{"YC", 4, false, func(p ticker.Player) string { return fmt.Sprint(p.YellowCards) }},
+		{"RC", 4, false, func(p ticker.Player) string { return fmt.Sprint(p.RedCards) }},
+		{"Sv", 5, true, func(p ticker.Player) string { return blankZero(p.Saves) }},
+	}
+	var cols []column
+	statsWidth := 0
+	for _, c := range all {
+		if !c.wide || width >= 78 {
+			cols = append(cols, c)
+			statsWidth += c.width
+		}
+	}
+	nameWidth := min(24, max(6, width-8-statsWidth))
 
-	lines := []string{dimStyle.Render(padLeft("#", 3) + " Pos " + padRight("Player", nameWidth) + header)}
-	for _, p := range sorted {
-		lines = append(lines, padLeft(p.Jersey, 3)+"  "+padRight(p.Position, 3)+padRight(p.Name, nameWidth)+
-			columns(fmt.Sprint(p.Appearances), fmt.Sprint(p.Starts), fmt.Sprint(p.Goals), fmt.Sprint(p.Assists),
-				fmt.Sprint(p.Shots), fmt.Sprint(p.ShotsOnTarget), fmt.Sprint(p.YellowCards), fmt.Sprint(p.RedCards),
-				blankZero(p.Saves)))
+	header := dimStyle.Render(padLeft("#", 3) + " Pos " + padRight("Player", nameWidth))
+	for _, c := range cols {
+		// Style only the label, so the underline doesn't run into the padding.
+		gap := strings.Repeat(" ", max(0, c.width-len(c.header)))
+		if slices.Contains(playerSorts[sortBy].columns, c.header) {
+			header += gap + sortedColumnStyle.Render(c.header)
+		} else {
+			header += dimStyle.Render(gap + c.header)
+		}
 	}
-	lines = append(lines, dimStyle.Render("Premier League only. St starts, Sh shots, SoT on target, Sv saves; s changes the sort."))
+	lines := []string{header}
+	for _, p := range sorted {
+		line := padLeft(p.Jersey, 3) + "  " + padRight(p.Position, 3) + padRight(p.Name, nameWidth)
+		for _, c := range cols {
+			line += padLeft(c.value(p), c.width)
+		}
+		lines = append(lines, line)
+	}
+	lines = append(lines, dimStyle.Render("Premier League only. St starts, Min minutes, Sh shots, SoT on target, Sv saves; s changes the sort."))
 	return fit(lines, width)
 }
 

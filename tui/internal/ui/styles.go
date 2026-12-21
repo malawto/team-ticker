@@ -20,6 +20,12 @@ var (
 			Bold(true).
 			Foreground(fgColor)
 
+	// The squad table header of the column it's sorted by.
+	sortedColumnStyle = lipgloss.NewStyle().
+				Bold(true).
+				Underline(true).
+				Foreground(fgColor)
+
 	dimStyle = lipgloss.NewStyle().
 			Foreground(dimColor)
 

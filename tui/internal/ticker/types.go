@@ -87,6 +87,7 @@ type Player struct {
 	Position      string `json:"position"`
 	Appearances   int    `json:"appearances"`
 	Starts        int    `json:"starts"`
+	Minutes       *int   `json:"minutes"` // nil when unknown
 	Goals         int    `json:"goals"`
 	Assists       int    `json:"assists"`
 	Shots         int    `json:"shots"`

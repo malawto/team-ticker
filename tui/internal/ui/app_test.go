@@ -38,7 +38,7 @@ func testDoc() *ticker.Document {
 		},
 		Players: []ticker.Player{
 			{Name: "Florian Wirtz", Jersey: "7", Position: "M", Appearances: 16, Starts: 16, Goals: 3, Assists: 6},
-			{Name: "Cody Gakpo", Jersey: "18", Position: "F", Appearances: 10, Starts: 9, Goals: 5, Assists: 3},
+			{Name: "Cody Gakpo", Jersey: "18", Position: "F", Appearances: 10, Starts: 9, Minutes: ptr(812), Goals: 5, Assists: 3},
 		},
 		Leaders: ticker.Leaders{
 			Goals:   []ticker.Leader{{Player: "Erling Haaland", Team: "Manchester City", Value: 15, Matches: intPtr(16)}},
@@ -206,6 +206,11 @@ func TestApp_StatsSortCycles(t *testing.T) {
 		t.Errorf("default sort put %s first", got)
 	}
 	m = send(m, key("s"))
+	if view := ansi.Strip(m.View()); first(view) != "Gakpo" || !strings.Contains(view, "sorted by minutes") ||
+		!strings.Contains(view, " 812") || !strings.Contains(view, "–") {
+		t.Errorf("minutes sort:\n%s", view)
+	}
+	m = send(m, key("s"))
 	if view := ansi.Strip(m.View()); first(view) != "Gakpo" || !strings.Contains(view, "sorted by goals") {
 		t.Errorf("goals sort:\n%s", view)
 	}
@@ -223,3 +228,5 @@ func TestMatchStatLines(t *testing.T) {
 		t.Error("expected no lines without stats")
 	}
 }
+
+func ptr(n int) *int { return &n }

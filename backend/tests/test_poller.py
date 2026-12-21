@@ -33,6 +33,7 @@ from poller import (
     news_from_espn,
     news_from_rss,
     players_from_roster,
+    played_athlete_ids,
     push_kuma_heartbeat,
     recent_results,
     season_of,
@@ -889,6 +890,16 @@ class ExtrasCacheTests(unittest.TestCase):
         self.time = EXTRAS_MAX_STALE_SECONDS + 1
         self.assertIsNone(self.cache.get("k", lambda: None))
 
+    def test_per_key_ttl(self):
+        fetch = mock.Mock(return_value="v")
+        self.cache.get("k", fetch, ttl=3600)
+        self.time = EXTRAS_TTL_SECONDS + 1
+        self.cache.get("k", fetch, ttl=3600)
+        fetch.assert_called_once()
+        self.time = 3601
+        self.cache.get("k", fetch, ttl=3600)
+        self.assertEqual(fetch.call_count, 2)
+
 
 class DocumentTests(unittest.TestCase):
     def test_sections_degrade_to_empty_when_every_source_is_down(self):
@@ -935,14 +946,26 @@ class SeasonStatsTests(unittest.TestCase):
         self.assertNotIn("Defence", groups)
         self.assertNotIn("Big chances created", groups["Attack"])
 
+    def test_foul_differential_is_fouls_won_minus_committed(self):
+        data = {"splits": {"categories": _stats(foulsCommitted=218, foulsSuffered=158)}}
+        rows = {r["label"]: r for r in season_stat_groups(data, played=16)[0]["stats"]}
+        self.assertEqual(rows["Foul differential"], {"label": "Foul differential", "value": "-60", "per_game": "-3.8"})
+        data = {"splits": {"categories": _stats(foulsCommitted=10, foulsSuffered=12)}}
+        rows = {r["label"]: r for r in season_stat_groups(data, played=0)[0]["stats"]}
+        self.assertEqual(rows["Foul differential"]["value"], "+2")
+        data = {"splits": {"categories": _stats(foulsCommitted=10)}}
+        rows = {r["label"]: r for r in season_stat_groups(data, played=1)[0]["stats"]}
+        self.assertNotIn("Foul differential", rows)
+
     def test_no_data(self):
         self.assertEqual(season_stat_groups(None, 10), [])
         self.assertEqual(season_stat_groups({"splits": {}}, 0), [])
 
 
 class PlayersTests(unittest.TestCase):
-    def _athlete(self, name, **values):
-        athlete = {"displayName": name, "jersey": "9", "position": {"abbreviation": "F"}}
+    def _athlete(self, name, athlete_id="1", **values):
+        athlete = {"id": athlete_id, "displayName": name, "jersey": "9",
+                   "position": {"abbreviation": "F"}}
         if values:
             athlete["statistics"] = {"splits": {"categories": _stats(**values)}}
         return athlete
@@ -962,6 +985,22 @@ class PlayersTests(unittest.TestCase):
 
     def test_no_data(self):
         self.assertEqual(players_from_roster(None), [])
+        self.assertEqual(played_athlete_ids(None), [])
+
+    def test_minutes_come_from_per_player_stats(self):
+        roster = {"athletes": [
+            self._athlete("Keeper", "10", appearances=16),
+            self._athlete("Missing", "11", appearances=2),
+            self._athlete("Bench", "12", appearances=0),
+            self._athlete("Bad id", "x", appearances=1),
+        ]}
+        self.assertEqual(played_athlete_ids(roster), ["10", "11"])
+        players = players_from_roster(roster, {
+            "10": {"splits": {"categories": _stats(minutes=1440, appearances=16)}},
+            "11": None,
+        })
+        minutes = {p["name"]: p["minutes"] for p in players}
+        self.assertEqual(minutes, {"Keeper": 1440, "Missing": None, "Bad id": None})
 
 
 class LeagueLeadersTests(unittest.TestCase):
