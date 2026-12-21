@@ -14,9 +14,12 @@ import (
 // margin means the poller likely isn't running, not just between cycles.
 const staleAfter = 35 * time.Minute
 
-// timeLayouts covers the two generated_at/kickoff_utc shapes poller.py
-// emits: with seconds (generated_at) and without (kickoff_utc, e.g.
-// "2026-08-29T11:30Z" — see next_fixture_from_scoreboard_range).
+// pageWidth is the layout width of the one-shot page, which can't assume a
+// terminal to measure.
+const pageWidth = 80
+
+// timeLayouts covers the two timestamp shapes poller.py emits: with seconds
+// (generated_at, published) and without (kickoff_utc, "2026-08-29T11:30Z").
 var timeLayouts = []string{time.RFC3339, "2006-01-02T15:04Z"}
 
 func parseUTC(s string) (time.Time, bool) {
@@ -28,184 +31,75 @@ func parseUTC(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// Render renders the full single-page view of a ticker.json document.
+// Render renders ticker.json as a single page of text, for pipes and `watch`.
 func Render(doc *ticker.Document) string {
-	var b strings.Builder
+	now := time.Now()
+	sections := [][]string{
+		{banner(doc)},
+		hero(doc, now),
+		section("Table", tableLines(doc.Standings, pageWidth)),
+		section("Fixtures", fixtureLines(limit(doc.Fixtures, 5), pageWidth)),
+		section("Results", resultLines(limit(doc.Results, 5), pageWidth)),
+		section("News", headlineLines(limit(teamFirst(doc.News), 12), pageWidth, now)),
+		{footer(doc.GeneratedAt)},
+	}
+	return strings.Join(joinSections(sections...), "\n") + "\n"
+}
 
-	b.WriteString(banner(doc.Mode))
-	b.WriteString("\n\n")
+// section puts a heading above lines, or returns nil if there are none.
+func section(title string, lines []string) []string {
+	if len(lines) == 0 {
+		return nil
+	}
+	return append([]string{headingStyle.Render(title)}, lines...)
+}
 
+// joinSections concatenates the non-empty sections, a blank line between each.
+func joinSections(sections ...[]string) []string {
+	var lines []string
+	for _, s := range sections {
+		if len(s) == 0 {
+			continue
+		}
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, s...)
+	}
+	return lines
+}
+
+// teamFirst moves the team's stories ahead of general news, for summaries too
+// short to show everything. Each group keeps its order.
+func teamFirst(news []ticker.NewsItem) []ticker.NewsItem {
+	var team, general []ticker.NewsItem
+	for _, item := range news {
+		if item.IsTeam {
+			team = append(team, item)
+		} else {
+			general = append(general, item)
+		}
+	}
+	return append(team, general...)
+}
+
+func limit[T any](items []T, n int) []T {
+	return items[:min(n, len(items))]
+}
+
+func banner(doc *ticker.Document) string {
+	name := "TEAM TICKER"
+	if doc.Team != "" {
+		name = strings.ToUpper(doc.Team)
+	}
 	switch doc.Mode {
 	case "live":
-		if doc.Live != nil {
-			b.WriteString(renderLive(doc.Live))
-		}
+		return bannerStyle.Foreground(liveColor).Render(name + "  ● LIVE")
 	case "matchday":
-		if doc.Matchday != nil {
-			b.WriteString(renderMatchday(doc.Matchday))
-		}
-	case "idle":
-		if doc.Idle != nil {
-			b.WriteString(renderIdle(doc.Idle))
-		}
+		return bannerStyle.Foreground(matchdayColor).Render(name + "  ○ MATCHDAY")
 	default:
-		b.WriteString(errorStyle.Render(fmt.Sprintf("unrecognized mode %q in ticker.json", doc.Mode)))
-		b.WriteString("\n")
+		return bannerStyle.Foreground(idleColor).Render(name)
 	}
-
-	b.WriteString("\n")
-	b.WriteString(footer(doc.GeneratedAt))
-	b.WriteString("\n")
-
-	return b.String()
-}
-
-func banner(mode string) string {
-	switch mode {
-	case "live":
-		return bannerStyle.Foreground(liveColor).Render("● LIVE")
-	case "matchday":
-		return bannerStyle.Foreground(matchdayColor).Render("○ MATCHDAY")
-	case "idle":
-		return bannerStyle.Foreground(idleColor).Render("TEAM TICKER")
-	default:
-		return bannerStyle.Foreground(dimColor).Render(strings.ToUpper(mode))
-	}
-}
-
-func homeAwayLabel(homeAway string) string {
-	switch homeAway {
-	case "home":
-		return "vs"
-	case "away":
-		return "at"
-	default:
-		return "vs/at"
-	}
-}
-
-func renderLive(l *ticker.Live) string {
-	var b strings.Builder
-
-	b.WriteString(fmt.Sprintf("%s %s\n\n", homeAwayLabel(l.HomeAway), headingStyle.Render(l.Opponent)))
-
-	teamScore, oppScore := "–", "–"
-	if l.Score.Team != nil {
-		teamScore = fmt.Sprintf("%d", *l.Score.Team)
-	}
-	if l.Score.Opponent != nil {
-		oppScore = fmt.Sprintf("%d", *l.Score.Opponent)
-	}
-	b.WriteString(scoreStyle.Render(fmt.Sprintf("%s — %s", teamScore, oppScore)))
-	b.WriteString("\n\n")
-
-	detail := l.StatusDetail
-	if l.Clock != "" {
-		if detail != "" {
-			detail = fmt.Sprintf("%s, %s", l.Clock, detail)
-		} else {
-			detail = l.Clock
-		}
-	}
-	if detail != "" {
-		b.WriteString(dimStyle.Render(detail))
-		b.WriteString("\n")
-	}
-
-	return b.String()
-}
-
-func renderMatchday(m *ticker.Matchday) string {
-	var b strings.Builder
-
-	b.WriteString(fmt.Sprintf("%s %s\n\n", homeAwayLabel(m.HomeAway), headingStyle.Render(m.Opponent)))
-
-	if m.FinalScore != nil {
-		teamScore, oppScore := "–", "–"
-		if m.FinalScore.Team != nil {
-			teamScore = fmt.Sprintf("%d", *m.FinalScore.Team)
-		}
-		if m.FinalScore.Opponent != nil {
-			oppScore = fmt.Sprintf("%d", *m.FinalScore.Opponent)
-		}
-		b.WriteString(scoreStyle.Render(fmt.Sprintf("Final: %s — %s", teamScore, oppScore)))
-		b.WriteString("\n")
-		return b.String()
-	}
-
-	if m.KickoffUTC != "" {
-		if kt, ok := parseUTC(m.KickoffUTC); ok {
-			b.WriteString(dimStyle.Render("Kick-off: " + kt.Local().Format("Mon Jan 2, 3:04 PM MST")))
-			b.WriteString("\n")
-		} else {
-			b.WriteString(dimStyle.Render("Kick-off: " + m.KickoffUTC + " UTC"))
-			b.WriteString("\n")
-		}
-	}
-
-	return b.String()
-}
-
-func renderIdle(idle *ticker.Idle) string {
-	var b strings.Builder
-
-	b.WriteString(headingStyle.Render("Next fixture"))
-	b.WriteString("\n")
-	if idle.NextFixture.Opponent == nil || *idle.NextFixture.Opponent == "" {
-		b.WriteString(dimStyle.Render("None scheduled"))
-		b.WriteString("\n")
-	} else {
-		homeAway := "unknown"
-		if idle.NextFixture.HomeAway != nil {
-			homeAway = *idle.NextFixture.HomeAway
-		}
-		line := fmt.Sprintf("%s %s", homeAwayLabel(homeAway), *idle.NextFixture.Opponent)
-		if idle.NextFixture.KickoffUTC != nil {
-			if kt, ok := parseUTC(*idle.NextFixture.KickoffUTC); ok {
-				line += dimStyle.Render(" — " + kt.Local().Format("Mon Jan 2, 3:04 PM MST"))
-			}
-		}
-		b.WriteString(line)
-		b.WriteString("\n")
-	}
-	b.WriteString("\n")
-
-	table := idle.FullTable
-	if len(table) == 0 {
-		table = idle.Table
-	}
-	if len(table) > 0 {
-		b.WriteString(headingStyle.Render("Table"))
-		b.WriteString("\n")
-		b.WriteString(renderTable(table))
-		b.WriteString("\n")
-	}
-
-	if len(idle.Headlines) > 0 {
-		b.WriteString(headingStyle.Render("Headlines"))
-		b.WriteString("\n")
-		for _, h := range idle.Headlines {
-			b.WriteString(dimStyle.Render("• ") + h)
-			b.WriteString("\n")
-		}
-	}
-
-	return b.String()
-}
-
-func renderTable(rows []ticker.TableRow) string {
-	var b strings.Builder
-	for _, row := range rows {
-		line := fmt.Sprintf("%3d  %-24s P%-3d  Pts%-3d  GD%+d",
-			row.Position, row.Team, row.Played, row.Points, row.GoalDifference)
-		if row.IsTeam {
-			b.WriteString(teamRowStyle.Render(line))
-		} else {
-			b.WriteString(line)
-		}
-		b.WriteString("\n")
-	}
-	return b.String()
 }
 
 func footer(generatedAt string) string {

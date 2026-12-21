@@ -8,10 +8,9 @@ import (
 	"time"
 )
 
-// Fetch retrieves and decodes ticker.json from url (the same plain-HTTP
-// endpoint the Matrix Portal firmware polls — see secrets.py.example's
-// ticker_url). No auth, no retries: this is a one-shot CLI, not a
-// long-running poller, so a failure just surfaces as a single error.
+// Fetch retrieves and decodes ticker.json from url. No auth, no retries: the
+// interactive UI refetches on its own schedule, and one-shot mode just
+// surfaces the error.
 func Fetch(url string, timeout time.Duration) (*Document, error) {
 	client := &http.Client{Timeout: timeout}
 
@@ -35,5 +34,6 @@ func Fetch(url string, timeout time.Duration) (*Document, error) {
 		return nil, fmt.Errorf("decoding ticker.json from %s: %w", url, err)
 	}
 
+	doc.fillFromIdle()
 	return &doc, nil
 }

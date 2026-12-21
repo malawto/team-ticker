@@ -8,8 +8,7 @@ import (
 	"github.com/mikelawton/team-ticker-view/internal/ticker"
 )
 
-func intPtr(i int) *int       { return &i }
-func strPtr(s string) *string { return &s }
+func intPtr(i int) *int { return &i }
 
 func TestRender_Live(t *testing.T) {
 	doc := &ticker.Document{
@@ -20,12 +19,15 @@ func TestRender_Live(t *testing.T) {
 			Score:        ticker.Score{Team: intPtr(2), Opponent: intPtr(1)},
 			Clock:        "67'",
 			StatusDetail: "2nd Half",
+			Events: []ticker.MatchEvent{
+				{Kind: "own_goal", Clock: "12'", Player: "Some Defender", Side: "team"},
+			},
 		},
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 
 	out := Render(doc)
-	for _, want := range []string{"LIVE", "Arsenal", "2", "1", "67'", "2nd Half", "updated"} {
+	for _, want := range []string{"LIVE", "Arsenal", "2", "1", "67'", "2nd Half", "Some Defender (OG)", "updated"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("Render output missing %q:\n%s", want, out)
 		}
@@ -69,25 +71,8 @@ func TestRender_MatchdayFinal(t *testing.T) {
 }
 
 func TestRender_Idle(t *testing.T) {
-	doc := &ticker.Document{
-		Mode: "idle",
-		Idle: &ticker.Idle{
-			NextFixture: ticker.NextFixture{
-				Opponent:   strPtr("Nottingham Forest"),
-				KickoffUTC: strPtr("2026-08-29T11:30Z"),
-				HomeAway:   strPtr("home"),
-			},
-			FullTable: []ticker.TableRow{
-				{Team: "Manchester City", Abbreviation: "MNC", Position: 1, Played: 2, Points: 6, GoalDifference: 4},
-				{Team: "Liverpool", Abbreviation: "LIV", Position: 10, Played: 1, Points: 1, GoalDifference: 0, IsTeam: true},
-			},
-			Headlines: []string{"Some transfer headline"},
-		},
-		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
-	}
-
-	out := Render(doc)
-	for _, want := range []string{"TEAM TICKER", "Nottingham Forest", "Manchester City", "Liverpool", "Some transfer headline"} {
+	out := Render(testDoc())
+	for _, want := range []string{"LIVERPOOL", "Hull City", "Manchester City", "Liverpool sign keeper", "2-1"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("Render output missing %q:\n%s", want, out)
 		}

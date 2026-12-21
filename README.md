@@ -1,8 +1,8 @@
 # team-ticker
 
-A generic sports ticker: a Python backend that polls ESPN and BBC Sport for
-a configured team's fixture status and league news, and CircuitPython
-firmware for an Adafruit Matrix Portal M4 LED matrix that displays it.
+A football ticker for the terminal: a Python backend that polls ESPN and BBC
+Sport for a configured team's matches, league table and news, and a Go TUI
+that displays it.
 
 No team or league is hardcoded — the reference/default instance is
 Liverpool FC / the English Premier League, but any team ESPN tracks works
@@ -13,26 +13,23 @@ by changing two environment variables.
 ```
 poller.py (Docker container, polls every 60s-15m)
     -> writes ticker.json to a bind-mounted volume
-        -> nginx serves it directly as a static file, both:
-            - HTTPS (mkcert cert)   — for browsers/normal .home traffic
-            - plain HTTP, no redirect — for the Matrix Portal, which can't
-              install a custom CA on its ESP32 co-processor
-                -> Matrix Portal M4 polls the HTTP copy and renders it
-                -> tui/'s team-ticker-view polls the same HTTP copy and
-                   prints a formatted snapshot to a terminal
+        -> nginx serves it directly as a static file
+            -> tui/'s team-ticker-view fetches it over HTTP every minute
 ```
 
 The backend and its consumers never talk to each other directly —
-`ticker.json` on disk is the entire interface. Nothing about a given
-display (WiFi, polling, rendering) depends on how that file got there, or
-on what else is reading it.
+`ticker.json` on disk is the entire interface. Nothing about a client
+depends on how that file got there, or on what else is reading it.
+
+This project originally drove an Adafruit Matrix Portal LED matrix. That was
+retired because of the board's memory limits; the firmware and its notes are
+in git history (last present at tag `matrix-portal-eol`).
 
 ## Repository layout
 
 ```
 backend/     Docker container + poller.py — fetches data, writes ticker.json
-firmware/    CircuitPython code for the Matrix Portal display
-tui/         Go CLI — prints a formatted single-page snapshot of ticker.json
+tui/         Go terminal client — interactive UI, or a one-page printout
 ```
 
 ## Configuration reference
@@ -44,6 +41,7 @@ Set via `backend/.env` (copy from `backend/.env.example`):
 | `TEAM_ID` | No | `364` (Liverpool FC) | ESPN's numeric team id. Find it by opening `https://site.api.espn.com/apis/site/v2/sports/soccer/<LEAGUE>/scoreboard` and reading a competitor's `team.id`. |
 | `LEAGUE` | No | `eng.1` | ESPN's league slug. |
 | `LOCAL_TZ` | No | `UTC` | IANA timezone name (e.g. `America/New_York`) `matchday` is judged against — a fixture is `matchday` when its kickoff falls on today's calendar date *in this timezone*, not UTC's. |
+| `BBC_TEAM_SLUG` | No | `liverpool` if `TEAM_ID` is `364`, else unset | Your team's slug in BBC Sport URLs (`.../football/teams/<slug>`). Adds its BBC team feed to the news. |
 | `PUID` / `PGID` | No | `1000` / `1000` | UID/GID the container runs as — must match the host user that owns the bind-mounted `data/` directory. Check with `id <your-user>`. |
 | `TICKER_JSON_PATH` | No (container-internal) | `/data/ticker.json` | Set in the Dockerfile, not `.env` — where `ticker.json` is written inside the container. Only relevant if you change the Dockerfile/compose volume layout. |
 | `KUMA_PUSH_URL` | No | unset | Push-monitor URL (Uptime Kuma or compatible). See **Monitoring** below. |
@@ -65,11 +63,13 @@ docker compose -f docker-compose.prod.yml up -d --build    # production
 ```
 
 `ticker.json` lands in the bind-mounted `data/` directory. Serve that
-directory (or just the file) over plain HTTP for the display — see
+directory (or just the file) over HTTP for the TUI — see
 **nginx / deployment notes** below for exactly how this project does it.
 
 Poll interval adapts to the mode just written: 60s while a match is live,
-5 minutes on matchday, 15 minutes idle.
+5 minutes on matchday, 15 minutes idle. Everything besides the current
+scoreboard (table, fixtures, news) is refetched at most every 10 minutes, and
+if one of those sources fails its last good copy is reused for up to 6 hours.
 
 ### Running tests
 
@@ -91,12 +91,22 @@ knowledge:
   `{}` for at least `eng.1`. The endpoint that actually returns standings
   data is `apis/v2/.../standings` — no `site/` segment. See
   `STANDINGS_URL_TEMPLATE` in `poller.py`.
-- **The team "schedule" endpoint only ever returns already-played
-  fixtures** — confirmed dead end, `?season=` and `?half=` params don't
-  change that. Getting the *next* fixture instead requires querying the
-  **scoreboard** endpoint with a forward-looking `dates=YYYYMMDD-YYYYMMDD`
-  range param (see `fetch_upcoming_scoreboard`), not the schedule endpoint
-  at all.
+- **The team "schedule" endpoint returns only already-played matches unless
+  you pass `?fixture=true`**, which returns only upcoming ones (`?season=`
+  and `?half=` don't change that). Using `all` as the league slug
+  (`soccer/all/teams/<id>/schedule`) covers every competition.
+- **Scoreboard date ranges stopped working.** `dates=YYYYMMDD-YYYYMMDD` now
+  returns a 400 ("Failed to get events endpoint") for any multi-day range;
+  this silently emptied `next_fixture` until December 2026. A single day
+  (`YYYYMMDD`) or a whole month (`YYYYMM`) still works.
+- **A league's scoreboard never includes cup or European matches.** On the
+  day of one, the poller reads that competition's scoreboard instead (see
+  `current_competition_slug`).
+- **Scores have two shapes**: strings on the scoreboard endpoint,
+  `{"value": 2.0, ...}` objects on the team schedule. Not-yet-played
+  scoreboard matches report `"0"`, not null.
+- **Own goals are credited to the team they count for**, while the player
+  named belongs to the other side.
 - **A claimed `curl`-vs-`requests` blocking difference did not reproduce.**
   Earlier notes on this project described `curl` getting blocked (403,
   Akamai TLS fingerprinting) against these ESPN endpoints while Python's
@@ -128,8 +138,8 @@ knowledge:
   has no HTTP server of its own, it just writes a file. Two server blocks
   on the same host/port pattern used elsewhere in this homelab: HTTPS with
   a mkcert cert, and plain HTTP with **no redirect** to HTTPS (unlike every
-  other `.home` site here) specifically because the Matrix Portal can't
-  follow a redirect to a scheme it can't establish trust for.
+  other `.home` site here). The missing redirect was for the retired Matrix
+  Portal, which couldn't trust the cert; the TUI works with either.
 - **`setfacl -m u:www-data:--x /home/mike` was required** on the deploy
   host. This was the first service there to have nginx read a file
   straight off disk under a user's home directory rather than reverse
@@ -140,13 +150,13 @@ knowledge:
 
 ## `ticker.json` schema
 
-Firmware only reads `next_fixture`, `full_table`, and `headlines` from
-`idle` — `table` (a ±2-team window around your team) is additional data in
-the payload not currently consumed by the reference firmware, useful if
-you build a narrower display instead of the full vertical scroll.
+`mode` plus its matching key (`idle`, `matchday` or `live`) describe the
+current match state. Everything else is present in every mode, and is empty
+if its source is unavailable. `idle` also carries `table`, `full_table` and
+`headlines`, kept for clients older than 0.2.0.
 
 <details>
-<summary>Real example (idle mode, trimmed)</summary>
+<summary>Example (idle mode, trimmed)</summary>
 
 ```json
 {
@@ -156,20 +166,40 @@ you build a narrower display instead of the full vertical scroll.
       "opponent": "Nottingham Forest",
       "kickoff_utc": "2026-08-29T11:30Z",
       "home_away": "home"
-    },
-    "table": [
-      { "team": "Liverpool", "abbreviation": "LIV", "position": 10, "played": 1, "points": 1, "goal_difference": 0, "is_team": true }
-    ],
-    "full_table": [
-      { "team": "Manchester City", "abbreviation": "MNC", "position": 1, "played": 2, "points": 6, "goal_difference": 4, "is_team": false }
-    ],
-    "headlines": [
-      "What will Jackson bring to Villa with Watkins set for exit?"
-    ]
+    }
   },
-  "generated_at": "2026-08-28T21:17:18Z"
+  "team": "Liverpool",
+  "league": "English Premier League",
+  "standings": [
+    { "team": "Liverpool", "abbreviation": "LIV", "position": 4, "played": 16,
+      "wins": 8, "draws": 5, "losses": 3, "goals_for": 23, "goals_against": 16,
+      "points": 29, "goal_difference": 7, "zone": "Champions League",
+      "form": "DWLDW", "is_team": true }
+  ],
+  "fixtures": [
+    { "opponent": "Hull City", "opponent_abbreviation": "HUL", "home_away": "away",
+      "kickoff_utc": "2026-12-26T17:30Z", "competition": "Premier League",
+      "venue": "The MKM Stadium" }
+  ],
+  "results": [
+    { "opponent": "AFC Bournemouth", "opponent_abbreviation": "BOU", "home_away": "home",
+      "kickoff_utc": "2026-12-16T20:00Z", "competition": "Carabao Cup",
+      "venue": "Anfield", "score": { "team": 4, "opponent": 2 } }
+  ],
+  "league_matches": [
+    { "home": "Hull City", "away": "Tottenham Hotspur", "home_score": 2, "away_score": 0,
+      "kickoff_utc": "2026-12-14T20:00Z", "state": "post", "status_detail": "FT",
+      "is_team": false }
+  ],
+  "news": [
+    { "title": "...", "summary": "...", "url": "https://...", "source": "BBC",
+      "published": "2026-12-21T12:01:07Z", "is_team": true }
+  ],
+  "generated_at": "2026-12-21T19:14:19Z"
 }
 ```
+
+`form` reads oldest to newest.
 
 `mode` is `"live"` or `"matchday"` instead, with a differently-shaped
 top-level key to match:
@@ -178,7 +208,8 @@ top-level key to match:
 { "mode": "live", "live": {
   "opponent": "...", "home_away": "home",
   "score": { "team": 2, "opponent": 1 },
-  "clock": "67'", "period": 2, "status_detail": "2nd Half"
+  "clock": "67'", "period": 2, "status_detail": "2nd Half",
+  "events": [ { "kind": "goal", "clock": "37'", "player": "...", "side": "team" } ]
 }}
 ```
 
@@ -190,121 +221,27 @@ top-level key to match:
 ```
 
 `matchday` gets a `final_score` key instead of `kickoff_utc` once the match
-has finished but before ESPN's data settles back to a normal fixture.
+has finished, plus the same `events` list as `live`. `kind` is `goal`,
+`penalty`, `own_goal` or `red_card`.
 
 </details>
-
-## Matrix Portal firmware
-
-Hardware: an Adafruit Matrix Portal M4 driving a 64x32 HUB75 LED matrix
-panel, running **CircuitPython 10.2.1**.
-
-1. Install CircuitPython 10.2.1 on the board, then copy onto the
-   `CIRCUITPY` drive:
-   - `firmware/code.py` → `code.py`
-   - The library bundle below → `lib/`
-
-2. Copy `firmware/secrets.py.example` → `secrets.py` on `CIRCUITPY` and
-   fill in:
-
-   | Key | Required | Notes |
-   |---|---|---|
-   | `ssid` / `password` | Yes | Your WiFi network. |
-   | `ticker_url` | Yes | Plain-HTTP URL to your backend's `ticker.json`. |
-   | `utc_offset_minutes` | No | In minutes, not hours — exact for fractional-hour timezones. |
-   | `timezone_label` | No | Label shown next to the converted local time, e.g. `"EDT"`. |
-
-3. Save — CircuitPython auto-reloads and starts polling.
-
-<details>
-<summary>CircuitPython library bundle (traced from actual imports, CircuitPython 10.2.1)</summary>
-
-`code.py` itself only directly imports `adafruit_display_text` and
-`adafruit_matrixportal` — `adafruit_matrixportal.matrixportal.MatrixPortal`
-is a fairly heavy convenience wrapper (WiFi, HTTP, and more) that pulls in
-most of the rest transitively. This is the exact set verified working on
-the actual device, so a future re-provision doesn't need to re-trace
-imports from scratch:
-
-```
-adafruit_bitmap_font/
-adafruit_bus_device/
-adafruit_connection_manager.mpy
-adafruit_display_text/
-adafruit_esp32spi/
-adafruit_fakerequests.mpy
-adafruit_matrixportal/
-adafruit_portalbase/
-adafruit_requests.mpy
-adafruit_ticks.mpy
-neopixel.mpy
-simpleio.mpy
-```
-
-`adafruit_imageload/`, `adafruit_io/`, `adafruit_minimqtt/`, and
-`adafruit_miniqr.mpy` are also present on the currently-provisioned device
-but **not required** by the current `code.py` — `adafruit_imageload` is a
-leftover from an abandoned team-crest interstitial feature (reverted for
-memory-safety reasons, see git history), the rest came bundled with
-`adafruit_matrixportal`'s optional extras. Safe to omit all four on a
-fresh provision.
-
-</details>
-
-### Rendering pattern: fighting a heap that never defragments
-
-CircuitPython's allocator does not compact or defragment memory —
-`gc.collect()` reclaims garbage but can't relocate live objects to close
-gaps, so on a board this memory-constrained, fragmentation alone can crash
-a `Label.text` assignment that's well within the *total* free memory
-reported. Two patterns exist specifically to avoid that, confirmed live on
-hardware over many rounds of `MemoryError` crashes:
-
-- **One `Label` object, created once at boot, reused for everything** by
-  mutating `.text`/`.color`/`.x`/`.y` — not a fresh `Label` per screen.
-  `MatrixPortal.add_text()`/`set_text()` allocate a brand-new `Label` every
-  call, which is fine for text that rarely changes but fragments the heap
-  fast at this project's update rate (2-3+ text changes per poll cycle).
-  A second permanent `Label` (tried for standings row-coloring) and a
-  permanent `TileGrid`+`Bitmap` (tried for a crest interstitial) were both
-  independently found to push this board over the edge even at small
-  sizes — the constraint is the *number* of permanent `displayio` objects
-  in the render tree, not any single one's content size. Both were
-  reverted; the standings table renders in one color, and there's no crest
-  feature.
-- **One screen per headline, not one screen with all of them joined.** A
-  ~400+ character joined string reliably crashed `Label._update_text` even
-  on the very first cycle with plenty of `gc.mem_free()` reported — the
-  allocator couldn't find one contiguous block that size despite enough
-  *total* free memory. Same reasoning applies to the standings table: it
-  renders in `TABLE_CHUNK_SIZE`-row chunks, not as one continuous scroll
-  through all ~20 teams.
-
-### `ascii_safe()`
-
-`terminalio.FONT` only covers a roughly US-keyboard character set.
-Football headlines routinely include £ (transfer fees), en/em dashes, and
-curly quotes — `ascii_safe()` substitutes the common ones to something
-legible and drops anything else outside ASCII, rather than every
-unmapped character rendering as a stray `.`.
-
-### Flashing: use a different machine than the primary dev machine
-
-Bilbo's (this project's dev machine) USB stack reports 0 capacity on this
-board's UF2 bootloader mass-storage device — flashing from Bilbo does not
-work. Root cause unconfirmed (untested whether it's a Linux/Windows driver
-difference or just needed a power cycle at the time). Flashing from a
-Windows machine worked without issue. Don't spend time re-discovering
-this — just use a different machine.
 
 ## Terminal client (`tui/`)
 
-`team-ticker-view` is a small Go CLI that fetches `ticker.json` from a
-running backend (the same plain-HTTP URL the Matrix Portal polls) and
-prints one formatted page to stdout — a terminal equivalent of the LED
-matrix display, not an interactive TUI. It has none of the LED matrix's
-memory constraints, so unlike the firmware it renders the *full* league
-table (`full_table`), not just the ±2-team window (`table`).
+`team-ticker-view` is a Go terminal app that shows `ticker.json` from a
+running backend and refreshes itself every minute.
+
+| Tab | Shows |
+|---|---|
+| 1 Overview | Current or next match, table, fixtures, results, top news |
+| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones |
+| 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
+| 4 Fixtures | The team's upcoming matches and results in all competitions |
+| 5 Scores | League matches from the last 8 days and next 10, opening at today |
+
+Keys: `1`–`5` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
+`g`/`G` to scroll, `r` to refresh, `q` to quit. In News, `enter` opens the
+story in your browser and `t` toggles team news only.
 
 ### Installing
 
@@ -324,13 +261,11 @@ go build -o team-ticker-view .
 ```sh
 cd tui
 ./build-deb.sh
-sudo apt install ./team-ticker-view_0.1.0_amd64.deb
+sudo apt install ./team-ticker-view_0.2.0_amd64.deb
 ```
 
 Installs `team-ticker-view` to `/usr/bin` for all users on the machine.
-Unlike nyt-term's `build-deb.sh`, this doesn't install a desktop
-entry/icon — the tool prints one page and exits, so there's no
-persistent app window for a launcher to point at.
+It doesn't install a desktop entry or icon.
 
 ### Usage
 
@@ -341,12 +276,13 @@ it prompts once on stdin and saves your answer for next time — same
 first-run convention as nyt-term's API key prompt. `-set-url <url>` saves
 without fetching, for scripted setup.
 
-Run it again (alias it, or wrap it in `watch -n 60 ...`) whenever you want
-a fresh look — it doesn't poll on its own. The footer's "updated Xm ago"
-line turns into a warning once `generated_at` is older than 35 minutes,
-since the backend's own slowest poll interval is 15 minutes (idle mode) —
-see `POLL_INTERVAL_BY_MODE` in `poller.py` — so anything well past that
-means the poller likely isn't running, not just between cycles.
+With `-once`, or whenever output isn't a terminal (a pipe, `watch`), it prints
+a single page and exits instead of starting the interactive UI.
+
+The "updated Xm ago" line turns into a warning once `generated_at` is older
+than 35 minutes, since the backend's own slowest poll interval is 15 minutes
+(idle mode) — see `POLL_INTERVAL_BY_MODE` in `poller.py` — so anything well
+past that means the poller likely isn't running, not just between cycles.
 
 **If `lfc-ticker.home` (or your equivalent `.home` hostname) fails to
 resolve** with `dial tcp: lookup ... no such host` even though
@@ -391,8 +327,6 @@ legitimate heartbeats.
 
 ## Where secrets live
 
-`backend/.env`, the Uptime Kuma push URL, and the Matrix Portal's WiFi
-credentials/`secrets.py` are all stored in 1Password — not reproduced here.
-Only `.example` templates (`backend/.env.example`,
-`firmware/secrets.py.example`) are committed; the real files are
+`backend/.env` and the Uptime Kuma push URL are stored in 1Password — not
+reproduced here. Only `backend/.env.example` is committed; the real file is
 gitignored.

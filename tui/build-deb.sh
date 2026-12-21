@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # Build a .deb package for team-ticker-view: just the binary, installed
-# system-wide under /usr/bin. Unlike nyt-term's build-deb.sh, there's no
-# desktop entry/icon here — this tool prints one page and exits, so
-# there's no persistent app window for a launcher to point at.
+# system-wide under /usr/bin.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -46,11 +44,10 @@ Priority: optional
 Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE_KB
 Maintainer: Mike Lawton <mikelawton@gmail.com>
-Description: Terminal snapshot viewer for team-ticker
- Fetches ticker.json from a running team-ticker backend and prints a
- single formatted page to stdout — live score, matchday, or next
- fixture/table/headlines — a terminal equivalent of the Matrix Portal
- display, not an interactive TUI.
+Description: Terminal client for team-ticker
+ Shows ticker.json from a running team-ticker backend: live score, league
+ table, fixtures, results, scores and news. Interactive by default; prints a
+ single page with -once or when piped.
 EOF
 
 OUT="$SCRIPT_DIR/${PKG_NAME}_${VERSION}_${ARCH}.deb"
