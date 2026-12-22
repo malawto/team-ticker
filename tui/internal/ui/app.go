@@ -23,11 +23,12 @@ const (
 	tabNews
 	tabFixtures
 	tabScores
-	tabStats
+	tabTeamStats
+	tabLeagueStats
 	tabCount
 )
 
-var tabNames = [tabCount]string{"Overview", "Table", "News", "Fixtures", "Scores", "Stats"}
+var tabNames = [tabCount]string{"Overview", "Table", "News", "Fixtures", "Scores", "Team Stats", "League Stats"}
 
 // chromeHeight is the lines around the body: banner, tab bar, a blank line
 // above the body, and the footer.
@@ -62,6 +63,7 @@ type model struct {
 	playerSort    int // index into playerSorts
 	tableIndex    int // selected row on the table tab
 	scoresIndex   int // selected match on the scores tab
+	categoryIndex int // selected category on the league stats tab
 
 	detail       *detailView // open page over the current tab, if any
 	detailOffset int
@@ -197,7 +199,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key := msg.String(); key {
 	case "q", "ctrl+c":
 		return m, tea.Quit
-	case "1", "2", "3", "4", "5", "6":
+	case "1", "2", "3", "4", "5", "6", "7":
 		m.tab, m.detail = int(key[0]-'1'), nil
 	case "tab", "right", "l":
 		m.tab, m.detail = (m.tab+1)%tabCount, nil
@@ -210,9 +212,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "up", "k":
 		m.move(-1)
 	case "pgdown", " ", "ctrl+d":
-		m.move(page)
+		m.movePage(page)
 	case "pgup", "ctrl+u":
-		m.move(-page)
+		m.movePage(-page)
 	case "home", "g":
 		m.move(-1 << 20)
 	case "end", "G":
@@ -228,7 +230,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.selectStory(selected)
 		}
 	case "s":
-		if m.tab == tabStats || (m.detail != nil && m.detail.teamID != "") {
+		if m.tab == tabTeamStats || (m.detail != nil && m.detail.teamID != "") {
 			m.playerSort = (m.playerSort + 1) % len(playerSorts)
 		}
 	case "enter", "o":
@@ -279,9 +281,22 @@ func (m *model) move(delta int) {
 		m.tableIndex += delta
 	case m.tab == tabScores:
 		m.scoresIndex += delta
+	case m.tab == tabLeagueStats:
+		m.categoryIndex += delta
+		m.offsets[tabLeagueStats] = 0
 	default:
 		m.offsets[m.tab] += delta
 	}
+}
+
+// movePage moves by a page, which on the league stats tab scrolls the
+// ranking rather than changing category.
+func (m *model) movePage(delta int) {
+	if m.detail == nil && m.tab == tabLeagueStats {
+		m.offsets[tabLeagueStats] += delta
+		return
+	}
+	m.move(delta)
 }
 
 // keepVisible scrolls offset just enough for line to be in view.
@@ -307,6 +322,12 @@ func (m model) clamped() model {
 	if m.detail != nil {
 		last := len(m.detailLines()) - m.bodyHeight()
 		m.detailOffset = max(0, min(m.detailOffset, last))
+		return m
+	}
+	if m.tab == tabLeagueStats {
+		m.categoryIndex = max(0, min(m.categoryIndex, len(leagueCategories(m.doc))-1))
+		last := len(m.leaguePanel()) - m.bodyHeight()
+		m.offsets[tabLeagueStats] = max(0, min(m.offsets[tabLeagueStats], last))
 		return m
 	}
 	now := time.Now()
@@ -366,6 +387,8 @@ func (m model) View() string {
 			body = body[min(m.detailOffset, len(body)):]
 		} else if m.tab == tabNews {
 			body = m.newsView(time.Now())
+		} else if m.tab == tabLeagueStats {
+			body = m.leagueStatsView()
 		} else {
 			body = m.tabLines(time.Now())
 			body = body[min(m.offsets[m.tab], len(body)):]
@@ -387,15 +410,23 @@ func (m model) View() string {
 }
 
 func (m model) tabBar() string {
-	var b strings.Builder
-	for i, name := range tabNames {
-		style := tabStyle
-		if i == m.tab {
-			style = activeTabStyle
+	tabs := make([]string, tabCount)
+	render := func(padding int) {
+		for i, name := range tabNames {
+			style := tabStyle
+			if i == m.tab {
+				style = activeTabStyle
+			}
+			tabs[i] = style.Padding(0, padding).Render(fmt.Sprintf("%d %s", i+1, name))
 		}
-		b.WriteString(style.Render(fmt.Sprintf("%d %s", i+1, name)))
 	}
-	return b.String()
+	render(1)
+	if bar := strings.Join(tabs, ""); ansi.StringWidth(bar) <= m.width {
+		return bar
+	}
+	// Closer together, all the tabs fit in 80 columns.
+	render(0)
+	return strings.Join(tabs, " ")
 }
 
 func (m model) footerLine() string {
@@ -405,8 +436,10 @@ func (m model) footerLine() string {
 		keys = "esc back · ↑↓ scroll · s sort squad · q quit"
 	case m.detail != nil:
 		keys = "esc back · ↑↓ scroll · q quit"
-	case m.tab == tabStats:
+	case m.tab == tabTeamStats:
 		keys = "↑↓ scroll · s sort squad · r refresh · q quit"
+	case m.tab == tabLeagueStats:
+		keys = "↑↓ category · PgUp/PgDn scroll · r refresh · q quit"
 	case m.tab == tabTable:
 		keys = "↑↓ select · enter team stats · r refresh · q quit"
 	case m.tab == tabScores:
@@ -433,7 +466,8 @@ func (m model) footerLine() string {
 	return status + "  " + dimStyle.Render(keys)
 }
 
-// tabLines is the full, unscrolled content of every tab but news.
+// tabLines is the full, unscrolled content of every tab but news and league
+// stats, which lay themselves out.
 func (m model) tabLines(now time.Time) []string {
 	d, w := m.doc, m.width
 	var lines []string
@@ -455,7 +489,7 @@ func (m model) tabLines(now time.Time) []string {
 		}
 	case tabScores:
 		lines, _, _ = leagueLines(d.LeagueMatches, w, now, m.scoresIndex)
-	case tabStats:
+	case tabTeamStats:
 		lines = statsLines(d, w, m.playerSort)
 	}
 	if len(lines) == 0 {

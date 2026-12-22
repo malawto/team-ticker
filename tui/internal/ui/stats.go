@@ -33,7 +33,7 @@ func deref(n *int) int {
 	return *n
 }
 
-// statsLines is the stats tab: season numbers, the squad, and league leaders.
+// statsLines is the team stats tab: season numbers and the squad.
 func statsLines(d *ticker.Document, width, sortBy int) []string {
 	only := leagueOnly(d)
 	title := "Season · " + only
@@ -42,21 +42,9 @@ func statsLines(d *ticker.Document, width, sortBy int) []string {
 	}
 	season := seasonBlock(d, d.SeasonStats, width)
 
-	var leaders []string
-	scorers := leaderLines("Top scorers", d.Leaders.Goals, width)
-	assists := leaderLines("Top assists", d.Leaders.Assists, width)
-	if width >= 100 && len(scorers) > 0 && len(assists) > 0 {
-		colWidth := (width - 3) / 2
-		leaders = columns(leaderLines("Top scorers", d.Leaders.Goals, colWidth),
-			leaderLines("Top assists", d.Leaders.Assists, colWidth), colWidth)
-	} else {
-		leaders = joinSections(scorers, assists)
-	}
-
 	return joinSections(
 		section(title, season),
 		section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(d.Players, width, sortBy)),
-		leaders,
 	)
 }
 
@@ -130,11 +118,7 @@ func statGroupLines(d *ticker.Document, groups []ticker.StatGroup, width int) []
 					value = lossStyle.Render(value)
 				}
 			}
-			perGame := padLeft(s.PerGame, statPerGameWidth)
-			if pct := percentText(s); pct != "" {
-				perGame = padRight(" ("+pct+")", statPerGameWidth)
-			}
-			line := padRight(s.Label, statLabelWidth) + value + dimStyle.Render(perGame)
+			line := padRight(s.Label, statLabelWidth) + value + dimStyle.Render(perGameText(s))
 			if ranked {
 				line += padLeft(rankText(d.Teams, g.Title, s), statRankWidth)
 			}
@@ -158,6 +142,15 @@ func percentText(s ticker.StatRow) string {
 		}
 	}
 	return ""
+}
+
+// perGameText fills the per-game column, which holds the percentage for
+// figures that have one.
+func perGameText(s ticker.StatRow) string {
+	if pct := percentText(s); pct != "" {
+		return padRight(" ("+pct+")", statPerGameWidth)
+	}
+	return padLeft(s.PerGame, statPerGameWidth)
 }
 
 // rankText is where a figure stands among the league's clubs, e.g. "3rd",
