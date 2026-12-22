@@ -8,7 +8,7 @@ import (
 )
 
 // detailView is a page opened from a tab: a club's stats from the table, or
-// a head-to-head comparison from the scores.
+// a match's report or head-to-head comparison from the scores or fixtures.
 type detailView struct {
 	teamID string              // set for a team page
 	match  *ticker.LeagueMatch // set for a comparison

@@ -18,10 +18,12 @@ type Document struct {
 	Fixtures      []Match       `json:"fixtures"`
 	Results       []Match       `json:"results"`
 	LeagueMatches []LeagueMatch `json:"league_matches"`
-	News          []NewsItem    `json:"news"`
-	SeasonStats   []StatGroup   `json:"season_stats"`
-	Players       []Player      `json:"players"`
-	Leaders       Leaders       `json:"leaders"`
+	// Recent finished matches by event id: LeagueMatches and Results.
+	MatchReports map[string]MatchReport `json:"match_reports"`
+	News         []NewsItem             `json:"news"`
+	SeasonStats  []StatGroup            `json:"season_stats"`
+	Players      []Player               `json:"players"`
+	Leaders      Leaders                `json:"leaders"`
 	// Every league club by team id, and the league's average season stats.
 	Teams          map[string]TeamPage `json:"teams"`
 	LeagueAverages []StatGroup         `json:"league_averages"`
@@ -32,6 +34,8 @@ type Document struct {
 // Match is one of the team's own fixtures or results. Score is only set for
 // results.
 type Match struct {
+	EventID              string `json:"event_id"`
+	OpponentID           string `json:"opponent_id"`
 	Opponent             string `json:"opponent"`
 	OpponentAbbreviation string `json:"opponent_abbreviation"`
 	HomeAway             string `json:"home_away"`
@@ -44,6 +48,7 @@ type Match struct {
 // LeagueMatch is any match in the team's league. State is "pre", "in" or
 // "post"; scores are nil before kickoff.
 type LeagueMatch struct {
+	EventID      string `json:"event_id"`
 	Home         string `json:"home"`
 	Away         string `json:"away"`
 	HomeID       string `json:"home_id"`
@@ -54,6 +59,49 @@ type LeagueMatch struct {
 	State        string `json:"state"`
 	StatusDetail string `json:"status_detail"`
 	IsTeam       bool   `json:"is_team"`
+}
+
+// MatchReport is a finished match's log and statistics. Shootout and
+// Attendance are nil when there was none or it isn't known.
+type MatchReport struct {
+	Competition      string        `json:"competition"`
+	StatusDetail     string        `json:"status_detail"`
+	HomeAbbreviation string        `json:"home_abbreviation"`
+	AwayAbbreviation string        `json:"away_abbreviation"`
+	Shootout         *Shootout     `json:"shootout"`
+	Venue            string        `json:"venue"`
+	Attendance       *int          `json:"attendance"`
+	Referee          string        `json:"referee"`
+	Events           []ReportEvent `json:"events"`
+	Stats            []ReportStat  `json:"stats"`
+}
+
+type Shootout struct {
+	Home int `json:"home"`
+	Away int `json:"away"`
+}
+
+// ReportEvent is one entry in a match's log. Side ("home", "away" or "") is
+// who a goal counts for, so an own goal's scorer plays for the other side.
+// OtherPlayer assisted the goal or was substituted off. The score is the one
+// after the event.
+type ReportEvent struct {
+	Kind        string `json:"kind"`
+	Clock       string `json:"clock"`
+	Side        string `json:"side"`
+	Player      string `json:"player"`
+	OtherPlayer string `json:"other_player"`
+	HomeScore   int    `json:"home_score"`
+	AwayScore   int    `json:"away_score"`
+}
+
+// ReportStat is one statistic, already formatted. Ahead is the side with the
+// better figure, or "" when level or neither is clearly better.
+type ReportStat struct {
+	Label string `json:"label"`
+	Home  string `json:"home"`
+	Away  string `json:"away"`
+	Ahead string `json:"ahead"`
 }
 
 type NewsItem struct {

@@ -524,3 +524,102 @@ func TestApp_AllTabsNamedIn80Columns(t *testing.T) {
 		t.Errorf("tab bar %d wide: %q", ansi.StringWidth(bar), bar)
 	}
 }
+
+func reportDoc() *ticker.Document {
+	doc := testDoc()
+	doc.LeagueMatches = append(doc.LeagueMatches, ticker.LeagueMatch{EventID: "9", Home: "Liverpool", Away: "Team 1",
+		HomeID: "364", AwayID: "101", HomeScore: intPtr(2), AwayScore: intPtr(1), KickoffUTC: "2026-12-23T20:00Z", State: "post"})
+	doc.Fixtures = append(doc.Fixtures, ticker.Match{EventID: "11", Opponent: "Team 1", OpponentID: "101", HomeAway: "away", KickoffUTC: "2027-01-09T15:00Z"})
+	doc.Results = []ticker.Match{
+		{EventID: "8", Opponent: "Team 1", OpponentID: "101", HomeAway: "away", KickoffUTC: "2026-12-19T17:30Z", Score: &ticker.Score{Team: intPtr(1), Opponent: intPtr(1)}},
+		{EventID: "7", Opponent: "Wrexham", HomeAway: "home", KickoffUTC: "2026-12-12T17:30Z", Score: &ticker.Score{Team: intPtr(3), Opponent: intPtr(0)}},
+	}
+	attendance := 60261
+	report := ticker.MatchReport{
+		Competition: "Premier League", StatusDetail: "FT", HomeAbbreviation: "LIV", AwayAbbreviation: "TM1",
+		Venue: "Anfield", Attendance: &attendance, Referee: "A Referee",
+		Events: []ticker.ReportEvent{
+			{Kind: "goal", Clock: "12'", Side: "home", Player: "Florian Wirtz", OtherPlayer: "Cody Gakpo", HomeScore: 1},
+			{Kind: "half_time", Clock: "45'", HomeScore: 1},
+			{Kind: "own_goal", Clock: "50'", Side: "away", Player: "Joe Gomez", HomeScore: 1, AwayScore: 1},
+			{Kind: "substitution", Clock: "60'", Side: "away", Player: "On Player", OtherPlayer: "Off Player", HomeScore: 1, AwayScore: 1},
+			{Kind: "from_the_future", Player: "Nobody"},
+			{Kind: "penalty", Clock: "90'+2'", Side: "home", Player: "Cody Gakpo", HomeScore: 2, AwayScore: 1},
+		},
+		Stats: []ticker.ReportStat{{Label: "Passes completed", Home: "370/440 (84%)", Away: "222/293 (76%)", Ahead: "home"}},
+	}
+	shootout := report
+	shootout.Shootout = &ticker.Shootout{Home: 5, Away: 6}
+	doc.MatchReports = map[string]ticker.MatchReport{"9": report, "8": shootout}
+	return doc
+}
+
+func TestApp_FinishedMatchOpensReport(t *testing.T) {
+	for _, width := range []int{130, 80} {
+		m := send(model{}, tea.WindowSizeMsg{Width: width, Height: 40}, docMsg{doc: reportDoc()}, key("5"), key("G"), key("enter"))
+		view := ansi.Strip(m.View())
+		for _, want := range []string{"Liverpool 2-1 Team 1", "Anfield · attendance 60,261", "referee A Referee",
+			"Goal 1-0       Florian Wirtz, assist Cody Gakpo", "Half-time 1-0", "Own goal 1-1   Joe Gomez",
+			"On Player for Off Player", "Penalty 2-1", "370/440 (84%)"} {
+			if !strings.Contains(strings.Join(strings.Fields(view), " "), strings.Join(strings.Fields(want), " ")) {
+				t.Errorf("width %d: report missing %q:\n%s", width, want, view)
+			}
+		}
+		if strings.Contains(view, "Nobody") || strings.Contains(view, "League avg") {
+			t.Errorf("width %d: unexpected content:\n%s", width, view)
+		}
+	}
+}
+
+func TestApp_FixturesOpenMatches(t *testing.T) {
+	for _, width := range []int{160, 90} {
+		start := send(model{}, tea.WindowSizeMsg{Width: width, Height: 40}, docMsg{doc: reportDoc()}, key("4"))
+		cases := []struct {
+			row  int
+			want string
+		}{
+			{0, "no league stats for Hull City"},
+			{1, "Team 1 v Liverpool"}, // an upcoming match compares season stats
+			{2, "Team 1 1-1 Liverpool (5-6 on penalties)"},
+			{3, "no report for this match"},
+		}
+		for _, c := range cases {
+			m := start
+			for range c.row {
+				m = send(m, key("j"))
+			}
+			if view := ansi.Strip(send(m, key("enter")).View()); !strings.Contains(view, c.want) {
+				t.Errorf("width %d row %d: want %q:\n%s", width, c.row, c.want, view)
+			}
+		}
+	}
+
+	// The selection follows its match from upcoming to results.
+	m := send(model{}, tea.WindowSizeMsg{Width: 90, Height: 40}, docMsg{doc: reportDoc()}, key("4"), key("j"))
+	doc := reportDoc()
+	played := doc.Fixtures[1]
+	played.Score = &ticker.Score{Team: intPtr(0), Opponent: intPtr(0)}
+	doc.Fixtures, doc.Results = doc.Fixtures[:1], append([]ticker.Match{played}, doc.Results...)
+	doc.Results = append([]ticker.Match{{EventID: "12", Opponent: "No Score"}}, doc.Results...)
+	if m = send(m, docMsg{doc: doc}); ownMatches(m.doc)[m.fixtureIndex].EventID != "11" {
+		t.Errorf("selection moved to %d", m.fixtureIndex)
+	}
+}
+
+func TestApp_FixturesSelectionStaysVisible(t *testing.T) {
+	doc := reportDoc()
+	for i := range 15 {
+		doc.Fixtures = append(doc.Fixtures, ticker.Match{EventID: fmt.Sprint(100 + i), Opponent: fmt.Sprintf("Opponent %d", i), KickoffUTC: "2027-02-01T15:00Z"})
+	}
+	m := send(model{}, tea.WindowSizeMsg{Width: 80, Height: 12}, docMsg{doc: doc}, key("4"))
+	own := ownMatches(doc)
+	for i := range own {
+		if view := ansi.Strip(m.View()); m.fixtureIndex != i || !strings.Contains(view, own[i].Opponent) {
+			t.Fatalf("row %d (%s) not visible at index %d:\n%s", i, own[i].Opponent, m.fixtureIndex, view)
+		}
+		m = send(m, key("j"))
+	}
+	if view := ansi.Strip(send(m, key("g")).View()); !strings.Contains(view, "Upcoming") {
+		t.Errorf("heading hidden at the top:\n%s", view)
+	}
+}
