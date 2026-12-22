@@ -148,6 +148,16 @@ EXTRAS_MAX_STALE_SECONDS = 6 * 3600
 # calendar date has since rolled over.
 MATCH_WINDOW = timedelta(hours=4)
 
+# While a league match is on, its day's scoreboard and its report are
+# refetched every cycle. The TTL is just under the live poll interval, so
+# they're never skipped, but a failed fetch still reuses the last good copy.
+LIVE_TTL_SECONDS = 30
+# ESPN's scoreboard days run on US Eastern time.
+SCOREBOARD_TZ = ZoneInfo("America/New_York")
+# After a scheduled kickoff, poll at the live rate for this long waiting for
+# the match to show as started.
+KICKOFF_GRACE = timedelta(minutes=30)
+
 # How many places above/below the configured team to include in idle mode's
 # table slice, and how many headlines to surface.
 TABLE_CONTEXT_SIZE = 2
@@ -512,11 +522,25 @@ def fetch_extras(
         extras["bbc_team_news"] = cache.get(
             "bbc_team_news", lambda: fetch_headlines_xml(session, team_feed)
         )
+    # The months are cached for minutes; today's scoreboard, listed last so it
+    # overrides them, keeps scores current while matches are on.
+    for day in scoreboard_days_under_way(extras["league_months"], config.team_id, now):
+        extras["league_months"].append(
+            cache.get(
+                f"league_day_{day}",
+                lambda day=day: fetch_json(
+                    session, config.scoreboard_url, params={"dates": day}
+                ),
+                ttl=LIVE_TTL_SECONDS,
+            )
+        )
     # Only the condensed report is cached: a raw summary is about 400 KB.
-    for event_id, kickoff in finished_matches(extras, config.team_id, now).items():
-        settled = now - kickoff > MATCH_REPORT_SETTLES_AFTER
+    for event_id, match in reported_matches(extras, config.team_id, now).items():
+        live = match["state"] == "in"
+        settled = now - match["kickoff"] > MATCH_REPORT_SETTLES_AFTER
         extras["match_reports"][event_id] = cache.get(
-            f"match_report_{event_id}",
+            # Keyed by state so full time replaces the last live copy at once.
+            f"match_report_{event_id}_{match['state']}",
             lambda event_id=event_id: match_report(
                 fetch_json(
                     session,
@@ -525,7 +549,9 @@ def fetch_extras(
                     params={"event": event_id},
                 )
             ),
-            ttl=MATCH_REPORT_TTL_SECONDS if settled else EXTRAS_TTL_SECONDS,
+            ttl=LIVE_TTL_SECONDS if live
+            else MATCH_REPORT_TTL_SECONDS if settled
+            else EXTRAS_TTL_SECONDS,
         )
     return extras
 
@@ -1384,17 +1410,41 @@ def match_stats(
     return rows
 
 
-def finished_matches(extras: dict, team_id: str, now: datetime) -> dict[str, datetime]:
-    """Kickoff by event id of every finished match the document shows: the
-    league's recent scores and the team's results in all competitions."""
-    recent = league_matches(extras.get("league_months") or [], team_id)
-    shown = [
-        match for match in league_scores(recent, now)
-        if match["state"] == "post" and match["home_score"] is not None
-    ] + recent_results(extras.get("results"), team_id)
+def scoreboard_days_under_way(
+    months: list[Optional[dict]], team_id: str, now: datetime
+) -> list[str]:
+    """The YYYYMMDD scoreboard days of league matches that are on, or due to
+    have kicked off, according to possibly outdated months."""
+    return sorted(
+        {
+            f"{_parse_utc(match['kickoff_utc']).astimezone(SCOREBOARD_TZ):%Y%m%d}"
+            for match in league_matches(months, team_id)
+            if match["state"] != "post"
+            and timedelta(0) <= now - _parse_utc(match["kickoff_utc"]) <= MATCH_WINDOW
+        }
+    )
+
+
+def reported_matches(extras: dict, team_id: str, now: datetime) -> dict[str, dict]:
+    """State and kickoff, by event id, of every started match the document
+    shows: the league's recent scores, including matches in progress, and the
+    team's results in all competitions."""
+    results = [
+        {**match, "state": "post"} for match in recent_results(extras.get("results"), team_id)
+    ]
+    recent = [
+        match
+        for match in league_scores(
+            league_matches(extras.get("league_months") or [], team_id), now
+        )
+        if match["state"] in ("in", "post") and match["home_score"] is not None
+    ]
     return {
-        match["event_id"]: _parse_utc(match["kickoff_utc"])
-        for match in shown
+        match["event_id"]: {
+            "state": match["state"],
+            "kickoff": _parse_utc(match["kickoff_utc"]),
+        }
+        for match in results + recent
         if match["event_id"].isdigit()
     }
 
@@ -1495,7 +1545,7 @@ def report_events(key_events: Any, sides: dict[str, str]) -> list[dict]:
 
 
 def match_report(summary: Optional[dict]) -> Optional[dict]:
-    """A finished match's log and statistics, condensed from ESPN's match
+    """A match's log and statistics so far, condensed from ESPN's match
     summary; None if the summary is missing or has neither."""
     header = (summary or {}).get("header") or {}
     competition = (header.get("competitions") or [{}])[0]
@@ -1688,7 +1738,12 @@ def determine_mode(
         status_state = (
             (competition.get("status") or {}).get("type") or {}
         ).get("state", "pre")
-        if status_state == "in" or _is_on_date(
+        kickoff = _parse_utc(competition.get("date"))
+        # Still today's match just after midnight, so full time isn't missed.
+        just_played = kickoff is not None and (
+            timedelta(0) <= now - kickoff <= MATCH_WINDOW
+        )
+        if status_state == "in" or just_played or _is_on_date(
             competition.get("date"), now, local_tz
         ):
             return classify_competition(competition, team_id)
@@ -1828,7 +1883,12 @@ def run_once(
         local_tz=config.local_tz,
     )
     log.info("mode determined: %s", mode_result["mode"])
-    add_match_stats(session, mode_result, scoreboard_data, slug or config.league, config.team_id)
+    own_report = add_match_stats(
+        session, mode_result, scoreboard_data, slug or config.league, config.team_id
+    )
+    # Covers cup and European matches in progress, which the league's
+    # scores don't include.
+    extras["match_reports"].update(own_report)
 
     document = build_ticker_document(
         mode_result, build_sections(extras, config.team_id, now)
@@ -1843,8 +1903,9 @@ def add_match_stats(
     scoreboard_data: Optional[dict],
     league: str,
     team_id: str,
-) -> None:
-    """Add both teams' statistics to a live or finished match's payload.
+) -> dict[str, dict]:
+    """Add both teams' statistics and the event id to a live or finished
+    match's payload, and return its report by event id, if there is one.
 
     The summary is fetched fresh every cycle rather than cached: during a
     live match that's the point.
@@ -1852,7 +1913,7 @@ def add_match_stats(
     mode = mode_result.get("mode")
     payload = mode_result.get(mode) if mode in ("live", "matchday") else None
     if payload is None or (mode == "matchday" and "final_score" not in payload):
-        return
+        return {}
     competition = find_team_competition(scoreboard_data or {}, team_id) or {}
     summary = None
     if str(competition.get("id", "")).isdigit():
@@ -1861,7 +1922,10 @@ def add_match_stats(
             SUMMARY_URL_TEMPLATE.format(league=league),
             params={"event": competition["id"]},
         )
+        payload["event_id"] = str(competition["id"])
     payload["stats"] = match_stats(competition, summary, team_id)
+    report = match_report(summary)
+    return {payload["event_id"]: report} if report and "event_id" in payload else {}
 
 
 def run() -> dict:
@@ -1874,6 +1938,26 @@ def run() -> dict:
     log.info("configured for team_id=%s league=%s", config.team_id, config.league)
     session = make_session()
     return run_once(session, config)
+
+
+def next_interval(document: dict, now: datetime) -> float:
+    """Seconds until the next cycle: the mode's interval, but the live rate
+    while any league match is on, and never sleeping through a kickoff."""
+    interval = POLL_INTERVAL_BY_MODE.get(document["mode"], POLL_INTERVAL_IDLE)
+    matches = document.get("league_matches") or []
+    if any(match["state"] == "in" for match in matches):
+        return min(interval, POLL_INTERVAL_LIVE)
+    kickoffs = [
+        _parse_utc(match["kickoff_utc"])
+        for match in [m for m in matches if m["state"] == "pre"]
+        + (document.get("fixtures") or [])
+    ]
+    for kickoff in kickoffs:
+        if kickoff is None or now - kickoff > KICKOFF_GRACE:
+            continue
+        until = (kickoff - now).total_seconds()
+        interval = min(interval, max(until, POLL_INTERVAL_LIVE))
+    return interval
 
 
 def run_loop() -> None:
@@ -1907,8 +1991,8 @@ def run_loop() -> None:
 
         push_kuma_heartbeat(session, config.kuma_push_url, "up", "OK")
         backoff = INITIAL_BACKOFF_SECONDS
-        interval = POLL_INTERVAL_BY_MODE.get(document["mode"], POLL_INTERVAL_IDLE)
-        log.info("next cycle in %ss (mode=%s)", interval, document["mode"])
+        interval = next_interval(document, datetime.now(timezone.utc))
+        log.info("next cycle in %.0fs (mode=%s)", interval, document["mode"])
         _shutdown_event.wait(interval)
 
     log.info("shutdown complete")
