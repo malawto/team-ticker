@@ -283,7 +283,7 @@ running backend and refreshes itself every minute.
 | 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones; `enter` opens the selected club's season stats with league ranks and averages, and its squad |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions; `enter` opens the same match pages as Scores (upcoming matches need a league opponent) |
-| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a finished one's game log (goals with running score, cards, substitutions) and match stats, otherwise the two clubs' season stats side by side with the league average |
+| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a finished one's game log (goals with running score, cards, substitutions) and match stats (the better figure in green), otherwise the two clubs' season stats side by side with the league average |
 | 6 Team Stats | Team season stats with each figure's league rank and the league average (green better, red worse), and the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined) |
 | 7 League Stats | The league's top scorers and assists, and every club ranked by any team stat (goals, fouls, foul differential, ...): `↑`/`↓` pick a category, `PgUp`/`PgDn` scroll the ranking |
 

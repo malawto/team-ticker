@@ -623,3 +623,23 @@ func TestApp_FixturesSelectionStaysVisible(t *testing.T) {
 		t.Errorf("heading hidden at the top:\n%s", view)
 	}
 }
+
+func TestReportStatLines_BetterFigureIsGreen(t *testing.T) {
+	lipgloss.SetColorProfile(termenv.ANSI256)
+	defer lipgloss.SetColorProfile(termenv.Ascii)
+
+	lines := reportStatLines(ticker.MatchReport{Stats: []ticker.ReportStat{
+		{Label: "Shots", Home: "11", Away: "16", Ahead: "away"},
+		{Label: "Fouls committed", Home: "8", Away: "12", Ahead: "home"},
+		{Label: "Saves", Home: "4", Away: "3"},
+	}})
+	for i, want := range []struct{ green, plain string }{{"16", "11"}, {"8", "12"}, {"", "4"}} {
+		line := lines[i+1] // after the header
+		if want.green != "" && !strings.Contains(line, winStyle.Render(want.green)) {
+			t.Errorf("%q is not green: %q", want.green, line)
+		}
+		if strings.Contains(line, winStyle.Render(want.plain)) {
+			t.Errorf("%q is green: %q", want.plain, line)
+		}
+	}
+}
