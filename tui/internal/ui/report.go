@@ -19,17 +19,18 @@ const (
 	reportSideBySide = 128
 )
 
-// reportFor is the finished match's report, if the backend sent one.
+// reportFor is a started match's report, if the backend sent one.
 func reportFor(d *ticker.Document, match ticker.LeagueMatch) (ticker.MatchReport, bool) {
-	if match.State != "post" || match.EventID == "" {
+	if match.State == "pre" || match.EventID == "" {
 		return ticker.MatchReport{}, false
 	}
 	r, ok := d.MatchReports[match.EventID]
 	return r, ok
 }
 
-// reportLines is a finished match's page: the log of what happened and both
-// clubs' statistics from the match.
+// reportLines is a started match's page: the log of what happened and both
+// clubs' statistics from the match. In progress, the log runs latest first so
+// that news is at the top.
 func reportLines(match ticker.LeagueMatch, r ticker.MatchReport, width int) []string {
 	score := scoreText(match.HomeScore) + "-" + scoreText(match.AwayScore)
 	title := match.Home + " " + score + " " + match.Away
@@ -37,8 +38,12 @@ func reportLines(match ticker.LeagueMatch, r ticker.MatchReport, width int) []st
 		title += fmt.Sprintf(" (%d-%d on penalties)", r.Shootout.Home, r.Shootout.Away)
 	}
 
+	status := r.StatusDetail
+	if match.State == "in" && match.StatusDetail != "" {
+		status = match.StatusDetail // from the same source as the score
+	}
 	details := []string{}
-	for _, s := range []string{r.StatusDetail, localKickoff(match.KickoffUTC), r.Competition, r.Venue} {
+	for _, s := range []string{status, localKickoff(match.KickoffUTC), r.Competition, r.Venue} {
 		if s != "" {
 			details = append(details, s)
 		}
@@ -54,7 +59,16 @@ func reportLines(match ticker.LeagueMatch, r ticker.MatchReport, width int) []st
 		head = append(head, dimStyle.Render(l))
 	}
 
-	log := section("Game log", reportEventLines(r))
+	logTitle, events := "Game log", reportEventLines(r)
+	if match.State == "in" {
+		title += " " + errorStyle.Render("● live")
+		logTitle = "Game log · latest first"
+		slices.Reverse(events)
+		if len(events) == 0 {
+			events = []string{dimStyle.Render("Nothing to report yet.")}
+		}
+	}
+	log := section(logTitle, events)
 	stats := section("Match stats", reportStatLines(r))
 	body := joinSections(log, stats)
 	if width >= reportSideBySide && len(log) > 0 && len(stats) > 0 {
@@ -202,6 +216,50 @@ func asLeagueMatch(d *ticker.Document, m ticker.Match) ticker.LeagueMatch {
 		match.HomeScore, match.AwayScore = match.AwayScore, match.HomeScore
 	}
 	return match
+}
+
+// currentMatch is the team's match that's on or finished today, in any
+// competition, if its report is there to open.
+func currentMatch(d *ticker.Document) (ticker.LeagueMatch, bool) {
+	var own ticker.Match
+	state, status := "", ""
+	switch {
+	case d.Mode == "live" && d.Live != nil:
+		own = ticker.Match{EventID: d.Live.EventID, Opponent: d.Live.Opponent, HomeAway: d.Live.HomeAway, Score: &d.Live.Score}
+		state, status = "in", d.Live.StatusDetail
+	case d.Mode == "matchday" && d.Matchday != nil && d.Matchday.FinalScore != nil:
+		own = ticker.Match{EventID: d.Matchday.EventID, Opponent: d.Matchday.Opponent, HomeAway: d.Matchday.HomeAway, Score: d.Matchday.FinalScore}
+		state = "post"
+	default:
+		return ticker.LeagueMatch{}, false
+	}
+	match := asLeagueMatch(d, own)
+	match.State, match.StatusDetail = state, status
+	_, ok := reportFor(d, match)
+	return match, ok
+}
+
+// latestMatch finds a match again in new data. The team's own current match
+// comes first, being the most up to date.
+func latestMatch(d *ticker.Document, was ticker.LeagueMatch) (ticker.LeagueMatch, bool) {
+	if was.EventID == "" {
+		return was, false
+	}
+	found, ok := was, false
+	if current, on := currentMatch(d); on && current.EventID == was.EventID {
+		found, ok = current, true
+	} else if i := slices.IndexFunc(d.LeagueMatches, func(x ticker.LeagueMatch) bool { return x.EventID == was.EventID }); i >= 0 {
+		found, ok = d.LeagueMatches[i], true
+	} else {
+		own := ownMatches(d)
+		if i := slices.IndexFunc(own, func(x ticker.Match) bool { return x.EventID == was.EventID }); i >= 0 {
+			found, ok = asLeagueMatch(d, own[i]), true
+		}
+	}
+	if found.KickoffUTC == "" {
+		found.KickoffUTC = was.KickoffUTC
+	}
+	return found, ok
 }
 
 // openOwnMatch opens the selected match from the fixtures tab: a finished

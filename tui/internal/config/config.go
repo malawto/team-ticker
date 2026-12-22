@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // Path is where settings are read from and written to:
-// ~/.config/team-ticker-view/env, containing a single TICKER_URL=... line.
+// ~/.config/team-ticker-view/env, one KEY=value per line:
+// TICKER_URL, and ALERTS (on or off).
 func Path() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -22,44 +24,78 @@ func Path() (string, error) {
 	return filepath.Join(home, ".config", "team-ticker-view", "env"), nil
 }
 
-// LoadURL reads TICKER_URL from Path. Returns "" (no error) if the config
-// file doesn't exist yet — that's the normal state before first run.
-func LoadURL() (string, error) {
+// LoadURL is the saved ticker.json URL, or "" if there is none yet — that's
+// the normal state before first run.
+func LoadURL() (string, error) { return load("TICKER_URL") }
+
+// SaveURL remembers url, creating the containing directory if needed.
+func SaveURL(url string) error { return save("TICKER_URL", url) }
+
+// LoadAlerts is whether match alerts are on, which they are unless turned off.
+func LoadAlerts() (bool, error) {
+	value, err := load("ALERTS")
+	return value != "off", err
+}
+
+// SaveAlerts remembers whether match alerts are on.
+func SaveAlerts(on bool) error {
+	if on {
+		return save("ALERTS", "on")
+	}
+	return save("ALERTS", "off")
+}
+
+// readLines is the settings file's non-empty lines; none if it doesn't exist.
+func readLines(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	var lines []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines, nil
+}
+
+func load(key string) (string, error) {
 	path, err := Path()
 	if err != nil {
 		return "", err
 	}
-
-	data, err := os.ReadFile(path)
+	lines, err := readLines(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
-		return "", fmt.Errorf("reading %s: %w", path, err)
+		return "", err
 	}
-
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "TICKER_URL=") {
-			continue
+	for _, line := range lines {
+		if value, ok := strings.CutPrefix(line, key+"="); ok {
+			return strings.Trim(value, `"'`), nil
 		}
-		url := strings.TrimPrefix(line, "TICKER_URL=")
-		return strings.Trim(url, `"'`), nil
 	}
-
 	return "", nil
 }
 
-// SaveURL writes url to Path, creating the containing directory if needed.
-func SaveURL(url string) error {
+// save sets one key, keeping the file's other lines.
+func save(key, value string) error {
 	path, err := Path()
 	if err != nil {
 		return err
 	}
+	lines, err := readLines(path)
+	if err != nil {
+		return err
+	}
+	lines = slices.DeleteFunc(lines, func(line string) bool { return strings.HasPrefix(line, key+"=") })
+	lines = append(lines, key+"="+value)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("creating config directory: %w", err)
 	}
-	if err := os.WriteFile(path, []byte("TICKER_URL="+url+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
 	return nil

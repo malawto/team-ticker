@@ -31,7 +31,10 @@ from poller import (
     league_scores,
     make_session,
     match_events,
-    finished_matches,
+    fetch_extras,
+    next_interval,
+    reported_matches,
+    scoreboard_days_under_way,
     match_report,
     match_stats,
     report_stats,
@@ -574,6 +577,15 @@ class IdleModeTableAndHeadlinesIntegrationTests(unittest.TestCase):
         self.assertEqual(
             result["idle"]["headlines"][0], "Liverpool eye January move"
         )
+
+
+class FinishedAfterMidnightTests(unittest.TestCase):
+    def test_still_matchday_until_the_match_window_ends(self):
+        board = _scoreboard_with(_competition("post", 2, 1, date="2026-12-21T22:30Z"))
+        def mode(hour):
+            return determine_mode(board, now=datetime(2026, 12, 22, hour, 15, tzinfo=timezone.utc))["mode"]
+        self.assertEqual(mode(0), "matchday")
+        self.assertEqual(mode(4), "idle")
 
 
 class PollIntervalTests(unittest.TestCase):
@@ -1122,7 +1134,8 @@ class MatchStatsTests(unittest.TestCase):
             fetch.assert_not_called()
 
             live = {"mode": "live", "live": {}}
-            add_match_stats(session, live, scoreboard, "eng.fa", "364")
+            self.assertEqual(add_match_stats(session, live, scoreboard, "eng.fa", "364"), {})
+            self.assertEqual(live["live"]["event_id"], "401")
             self.assertEqual(live["live"]["stats"][1]["label"], "Shots")
             self.assertIn("eng.fa/summary", fetch.call_args.args[1])
             self.assertEqual(fetch.call_args.kwargs["params"], {"event": "401"})
@@ -1205,13 +1218,14 @@ class MatchReportTests(unittest.TestCase):
             ("Fouls committed", "9", "4", "away"),
         ])
 
-    def test_finished_matches_covers_league_scores_and_results(self):
+    def test_reported_matches_covers_league_scores_and_results(self):
         def event(event_id, *args, **kwargs):
             return {**_event(*args, **kwargs), "id": event_id}
         extras = {
             "league_months": [{"events": [
                 event("1", "2026-12-19T15:00Z", ARSENAL, EVERTON, "post", (2, 1)),
                 event("2", "2026-12-26T15:00Z", ARSENAL, LIVERPOOL, "pre", (0, 0)),
+                event("6", "2026-12-21T11:00Z", ARSENAL, EVERTON, "in", (1, 0)),
                 event("3", "2026-11-19T15:00Z", ARSENAL, EVERTON, "post", (2, 1)),
             ]}],
             "results": {"events": [
@@ -1219,7 +1233,87 @@ class MatchReportTests(unittest.TestCase):
                 event("../5", "2026-11-13T15:00Z", LIVERPOOL, EVERTON, "post", (0, 0), schedule_scores=True),
             ]},
         }
-        self.assertEqual(set(finished_matches(extras, "364", NOW)), {"1", "4"})
+        self.assertEqual(
+            {k: m["state"] for k, m in reported_matches(extras, "364", NOW).items()},
+            {"1": "post", "4": "post", "6": "in"},
+        )
+
+
+class LiveLeagueMatchTests(unittest.TestCase):
+    KICKOFF = datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc)
+
+    def _month(self, state, score, date="2026-12-26T15:00Z"):
+        return {"events": [{**_event(date, ARSENAL, EVERTON, state, score), "id": "77"}]}
+
+    def test_days_under_way(self):
+        def days(minutes, state="pre"):
+            return scoreboard_days_under_way(
+                [None, self._month(state, (0, 0))], "364", self.KICKOFF + timedelta(minutes=minutes))
+        self.assertEqual(days(-1), [])
+        self.assertEqual(days(0), ["20261226"])
+        self.assertEqual(days(100, "in"), ["20261226"])
+        self.assertEqual(days(100, "post"), [])
+        self.assertEqual(days(300, "in"), [])
+        # ESPN's days are US Eastern: 01:00 UTC is still the day before.
+        late = self._month("in", (0, 0), "2026-12-27T01:00Z")
+        self.assertEqual(
+            scoreboard_days_under_way([late], "364", datetime(2026, 12, 27, 2, tzinfo=timezone.utc)),
+            ["20261226"])
+
+    def test_day_scoreboard_overrides_the_cached_month_through_full_time(self):
+        clock = [0.0]
+        cache = ExtrasCache(clock=lambda: clock[0])
+        config = mock.Mock(team_id="364", league="eng.1", scoreboard_url="http://x/eng.1/scoreboard",
+                           standings_url="s", bbc_team_slug=None)
+        day = {"response": self._month("in", (1, 0))}
+        goal = _key_event("goal", "368", "Scorer", scoring=True)
+        summaries = []
+
+        def fetch(session, url, params=None):
+            params = params or {}
+            if url.endswith("/summary"):
+                summaries.append(params["event"])
+                return _summary([goal] * len(summaries))
+            if params.get("dates") == "20261226":
+                return day["response"]
+            if params.get("dates") == "202612":
+                return self._month("pre", (0, 0))
+            return None
+
+        def cycle(minutes):
+            clock[0] = minutes * 60.0
+            now = self.KICKOFF + timedelta(minutes=minutes)
+            extras = fetch_extras(mock.Mock(), config, cache, now)
+            sections = build_sections(extras, "364", now)
+            match = sections["league_matches"][0]
+            report = sections["match_reports"].get("77")
+            return match["state"], match["home_score"], report and len(report["events"])
+
+        with mock.patch("poller.fetch_json", side_effect=fetch), \
+                mock.patch("poller.fetch_headlines_xml", return_value=None), \
+                mock.patch("poller.fetch_standings", return_value=None):
+            self.assertEqual(cycle(1), ("in", 1, 1))
+            self.assertEqual(cycle(2), ("in", 1, 2))  # refetched every cycle
+            day["response"] = None
+            self.assertEqual(cycle(3)[:2], ("in", 1))  # a failure keeps the last score
+            day["response"] = self._month("post", (2, 0))
+            self.assertEqual(cycle(4), ("post", 2, 4))  # not the last live copy
+
+    def test_next_interval(self):
+        def interval(minutes, state="pre", mode="idle", fixtures=()):
+            return next_interval(
+                {"mode": mode, "fixtures": list(fixtures),
+                 "league_matches": [{"state": state, "kickoff_utc": "2026-12-26T15:00Z"}]},
+                self.KICKOFF + timedelta(minutes=minutes))
+        self.assertEqual(interval(-60), 900)
+        self.assertEqual(interval(-10), 600)  # wakes at kickoff
+        self.assertEqual(interval(-0.5), 60)
+        self.assertEqual(interval(10), 60)  # late kickoff
+        self.assertEqual(interval(45), 900)  # not happening
+        self.assertEqual(interval(45, "in"), 60)
+        self.assertEqual(interval(120, "post"), 900)
+        self.assertEqual(interval(-60, mode="live"), 60)
+        self.assertEqual(interval(120, "post", fixtures=[{"kickoff_utc": "2026-12-26T17:05Z"}]), 300)
 
 
 if __name__ == "__main__":

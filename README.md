@@ -67,7 +67,8 @@ directory (or just the file) over HTTP for the TUI — see
 **nginx / deployment notes** below for exactly how this project does it.
 
 Poll interval adapts to the mode just written: 60s while a match is live,
-5 minutes on matchday, 15 minutes idle. Everything besides the current
+5 minutes on matchday, 15 minutes idle. It also polls every 60s while any
+other match in the league is on, and wakes at each kickoff. Everything besides the current
 scoreboard (table, fixtures, news) is refetched at most every 10 minutes, and
 if one of those sources fails its last good copy is reused for up to 6 hours.
 
@@ -242,7 +243,8 @@ whether `"high"` or `"low"` is better (`null` when neither). `teams` has
 every league club's season stats and squad by ESPN team id (only the
 configured team's squad has minutes); `league_averages` averages the
 clubs' season stats. `match_reports` has the game log and statistics of each
-finished match in `league_matches` and `results`, by `event_id`; an event's
+started match in `league_matches`, `results`, `live` and `matchday`, by
+`event_id`; an event's
 `side` is `home` or `away`, `other_player` is who assisted or went off, and a
 stat's `ahead` is the side with the better figure. The file is written as compact JSON.
 
@@ -283,7 +285,7 @@ running backend and refreshes itself every minute.
 | 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones; `enter` opens the selected club's season stats with league ranks and averages, and its squad |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions; `enter` opens the same match pages as Scores (upcoming matches need a league opponent) |
-| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a finished one's game log (goals with running score, cards, substitutions) and match stats (the better figure in green), otherwise the two clubs' season stats side by side with the league average |
+| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a started one's game log, updating while it's on (goals with running score, cards, substitutions) and match stats (the better figure in green), otherwise the two clubs' season stats side by side with the league average |
 | 6 Team Stats | Team season stats with each figure's league rank and the league average (green better, red worse), and the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined) |
 | 7 League Stats | The league's top scorers and assists, and every club ranked by any team stat (goals, fouls, foul differential, ...): `↑`/`↓` pick a category, `PgUp`/`PgDn` scroll the ranking |
 
@@ -293,7 +295,14 @@ During and after a match, Overview also shows both teams' match stats
 Keys: `1`–`7` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
 `g`/`G` to scroll, `r` to refresh, `q` to quit. In News, `enter` opens the
 story in your browser and `t` toggles team news only. The version is in the
-bottom right corner when the window has room for it. In Table, Fixtures and Scores,
+bottom right corner when the window has room for it.
+
+While it's open, the TUI rings the terminal bell and sends a desktop
+notification (`notify-send` on Linux) for your team's kick-offs, goals, red
+cards and full time, in any competition. `a` turns alerts off and on, and the
+choice is remembered; turning them on sends a test one. During a match,
+`enter` on Overview opens its game log. Alerts trail the match by up to about
+a minute and a half, on top of ESPN's own delay. In Table, Fixtures and Scores,
 `↑`/`↓` select a row and `enter` opens its page; `esc` goes back.
 
 ### Installing

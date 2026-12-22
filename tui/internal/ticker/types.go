@@ -18,7 +18,7 @@ type Document struct {
 	Fixtures      []Match       `json:"fixtures"`
 	Results       []Match       `json:"results"`
 	LeagueMatches []LeagueMatch `json:"league_matches"`
-	// Recent finished matches by event id: LeagueMatches and Results.
+	// Started matches by event id: LeagueMatches, Results and Live.
 	MatchReports map[string]MatchReport `json:"match_reports"`
 	News         []NewsItem             `json:"news"`
 	SeasonStats  []StatGroup            `json:"season_stats"`
@@ -61,7 +61,7 @@ type LeagueMatch struct {
 	IsTeam       bool   `json:"is_team"`
 }
 
-// MatchReport is a finished match's log and statistics. Shootout and
+// MatchReport is a match's log and statistics, so far if it's in progress. Shootout and
 // Attendance are nil when there was none or it isn't known.
 type MatchReport struct {
 	Competition      string        `json:"competition"`
@@ -194,6 +194,7 @@ type Score struct {
 }
 
 type Live struct {
+	EventID      string `json:"event_id"` // "" before kickoff
 	Opponent     string `json:"opponent"`
 	HomeAway     string `json:"home_away"`
 	Score        Score  `json:"score"`
@@ -206,6 +207,7 @@ type Live struct {
 }
 
 type Matchday struct {
+	EventID    string `json:"event_id"` // "" before kickoff
 	Opponent   string `json:"opponent"`
 	HomeAway   string `json:"home_away"`
 	KickoffUTC string `json:"kickoff_utc,omitempty"`

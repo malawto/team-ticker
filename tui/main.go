@@ -18,7 +18,7 @@ import (
 	"github.com/mikelawton/team-ticker-view/internal/ui"
 )
 
-const version = "0.8.0"
+const version = "0.9.0"
 
 func main() {
 	var (
@@ -54,7 +54,12 @@ func main() {
 	fetch := func() (*ticker.Document, error) { return ticker.Fetch(url, *timeout) }
 
 	if !*once && term.IsTerminal(os.Stdout.Fd()) && term.IsTerminal(os.Stdin.Fd()) {
-		if err := ui.Run(version, fetch); err != nil {
+		alerts, err := config.LoadAlerts()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "team-ticker-view:", err)
+			os.Exit(1)
+		}
+		if err := ui.Run(version, fetch, alerts, config.SaveAlerts); err != nil {
 			fmt.Fprintln(os.Stderr, "team-ticker-view:", err)
 			os.Exit(1)
 		}
