@@ -47,6 +47,8 @@ type (
 )
 
 type model struct {
+	version string // shown in the footer
+
 	fetch func() (*ticker.Document, error)
 	open  func(url string) error
 
@@ -70,9 +72,10 @@ type model struct {
 	detailOffset int
 }
 
-// Run starts the interactive UI and blocks until the user quits.
-func Run(fetch func() (*ticker.Document, error)) error {
-	m := model{fetch: fetch, open: openInBrowser, fetching: true}
+// Run starts the interactive UI and blocks until the user quits. version is
+// shown in the bottom right corner.
+func Run(version string, fetch func() (*ticker.Document, error)) error {
+	m := model{version: version, fetch: fetch, open: openInBrowser, fetching: true}
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err
 }
@@ -477,7 +480,17 @@ func (m model) footerLine() string {
 	case m.doc != nil:
 		status = footer(m.doc.GeneratedAt)
 	}
-	return status + "  " + dimStyle.Render(keys)
+	line := status + "  " + dimStyle.Render(keys)
+	if m.version == "" {
+		return line
+	}
+	// Bottom right, unless the window is too narrow for it.
+	version := "v" + m.version
+	gap := m.width - ansi.StringWidth(line) - ansi.StringWidth(version)
+	if gap < 2 {
+		return line
+	}
+	return line + strings.Repeat(" ", gap) + dimStyle.Render(version)
 }
 
 // tabLines is the full, unscrolled content of every tab but news and league
