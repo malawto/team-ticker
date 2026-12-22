@@ -412,3 +412,62 @@ func TestCompareLines_NoHighlightForEqualLookingFigures(t *testing.T) {
 		t.Errorf("better figure not bold: %q", line)
 	}
 }
+
+func TestRankText(t *testing.T) {
+	teams := map[string]ticker.TeamPage{}
+	row := func(n float64, better string) ticker.StatRow {
+		return ticker.StatRow{Label: "X", Number: &n, Better: better}
+	}
+	set := func(better string, numbers ...float64) {
+		clear(teams)
+		for i, n := range numbers {
+			teams[fmt.Sprint(i)] = ticker.TeamPage{SeasonStats: []ticker.StatGroup{{Title: "G", Stats: []ticker.StatRow{row(n, better)}}}}
+		}
+		// A club without the figure isn't counted.
+		teams["none"] = ticker.TeamPage{SeasonStats: []ticker.StatGroup{{Title: "G", Stats: []ticker.StatRow{{Label: "X"}}}}}
+	}
+	for _, c := range []struct {
+		better string
+		n      float64
+		want   string
+	}{
+		{"high", 5, "1st"}, {"high", 3, "=2nd"}, {"high", 1, "4th"},
+		{"low", 1, "1st"}, {"low", 3, "=2nd"}, {"low", 5, "4th"},
+		{"", 5, "1st"}, {"", 1, "4th"},
+	} {
+		set(c.better, 5, 3, 3, 1)
+		if got := rankText(teams, "G", row(c.n, c.better)); got != c.want {
+			t.Errorf("%q %v: got %q, want %q", c.better, c.n, got, c.want)
+		}
+	}
+	if got := rankText(teams, "G", ticker.StatRow{Label: "X"}); got != "" {
+		t.Errorf("no number: got %q", got)
+	}
+	set("high", 5)
+	if got := rankText(teams, "G", row(5, "high")); got != "" {
+		t.Errorf("only one club: got %q", got)
+	}
+}
+
+func TestCompletionPercentages(t *testing.T) {
+	doc := testDoc()
+	group := func(value string, n float64) []ticker.StatGroup {
+		return []ticker.StatGroup{{Title: "Possession", Stats: []ticker.StatRow{{Label: "Crosses completed", Value: value, Number: &n, Better: "high"}}}}
+	}
+	doc.Teams["364"] = ticker.TeamPage{Name: "Liverpool", Abbreviation: "LIV", SeasonStats: group("74/333", 22.222)}
+	doc.Teams["101"] = ticker.TeamPage{Name: "Team 1", Abbreviation: "TM1", SeasonStats: group("65/250", 26)}
+	doc.LeagueAverages = group("66/277", 23.655)
+	page := strings.Join(teamPageLines(doc, "364", 100, 0), "\n")
+	for _, want := range []string{"74/333 (22%)", "2nd", "24%"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("team page lacks %q:\n%s", want, page)
+		}
+	}
+	match := ticker.LeagueMatch{Home: "Team 1", Away: "Liverpool", HomeID: "101", AwayID: "364", State: "pre"}
+	compared := strings.Join(compareLines(doc, match, 100), "\n")
+	for _, want := range []string{"65/250 (26%)", "74/333 (22%)"} {
+		if !strings.Contains(compared, want) {
+			t.Errorf("comparison lacks %q:\n%s", want, compared)
+		}
+	}
+}
