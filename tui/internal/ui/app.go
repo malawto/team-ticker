@@ -22,10 +22,11 @@ const (
 	tabNews
 	tabFixtures
 	tabScores
+	tabStats
 	tabCount
 )
 
-var tabNames = [tabCount]string{"Overview", "Table", "News", "Fixtures", "Scores"}
+var tabNames = [tabCount]string{"Overview", "Table", "News", "Fixtures", "Scores", "Stats"}
 
 // chromeHeight is the lines around the body: banner, tab bar, a blank line
 // above the body, and the footer.
@@ -57,6 +58,7 @@ type model struct {
 	offsets       [tabCount]int
 	newsIndex     int
 	teamNewsOnly  bool
+	playerSort    int // index into playerSorts
 }
 
 // Run starts the interactive UI and blocks until the user quits.
@@ -134,22 +136,11 @@ func (m model) withDoc(doc *ticker.Document) model {
 	return m
 }
 
-// todayOffset is the scroll position in the scores tab that puts today (or the
-// next day with matches) at the top, with older scores above it.
+// todayOffset is the scroll position in the scores tab that puts today's box
+// at the top, with older scores above it.
 func todayOffset(matches []ticker.LeagueMatch, now time.Time) int {
-	year, month, day := now.Local().Date()
-	midnight := time.Date(year, month, day, 0, 0, 0, 0, time.Local)
-	past := 0
-	for past < len(matches) {
-		if t, ok := parseUTC(matches[past].KickoffUTC); ok && !t.Before(midnight) {
-			break
-		}
-		past++
-	}
-	if past == 0 {
-		return 0
-	}
-	return len(leagueLines(matches[:past], pageWidth)) + 1
+	_, line := leagueLines(matches, pageWidth, now)
+	return line
 }
 
 func (m *model) selectStory(story ticker.NewsItem) {
@@ -167,7 +158,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key := msg.String(); key {
 	case "q", "ctrl+c":
 		return m, tea.Quit
-	case "1", "2", "3", "4", "5":
+	case "1", "2", "3", "4", "5", "6":
 		m.tab = int(key[0] - '1')
 	case "tab", "right", "l":
 		m.tab = (m.tab + 1) % tabCount
@@ -194,6 +185,10 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.teamNewsOnly = !m.teamNewsOnly
 			m.newsIndex = 0
 			m.selectStory(selected)
+		}
+	case "s":
+		if m.tab == tabStats {
+			m.playerSort = (m.playerSort + 1) % len(playerSorts)
 		}
 	case "enter", "o":
 		if news := m.news(); m.tab == tabNews && m.newsIndex < len(news) {
@@ -308,6 +303,9 @@ func (m model) tabBar() string {
 
 func (m model) footerLine() string {
 	keys := "tab switch · ↑↓ scroll · r refresh · q quit"
+	if m.tab == tabStats {
+		keys = "↑↓ scroll · s sort squad · r refresh · q quit"
+	}
 	if m.tab == tabNews {
 		keys = "↑↓ select · enter open · t team only · r refresh · q quit"
 		if m.teamNewsOnly {
@@ -350,7 +348,9 @@ func (m model) tabLines(now time.Time) []string {
 			lines = joinSections(upcoming, results)
 		}
 	case tabScores:
-		lines = leagueLines(d.LeagueMatches, w)
+		lines, _ = leagueLines(d.LeagueMatches, w, now)
+	case tabStats:
+		lines = statsLines(d, w, m.playerSort)
 	}
 	if len(lines) == 0 {
 		return []string{dimStyle.Render("Nothing here yet — the backend didn't send this section.")}

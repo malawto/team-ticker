@@ -22,12 +22,13 @@ func TestRender_Live(t *testing.T) {
 			Events: []ticker.MatchEvent{
 				{Kind: "own_goal", Clock: "12'", Player: "Some Defender", Side: "team"},
 			},
+			Stats: []ticker.MatchStat{{Label: "Shots", Team: "9", Opponent: "4"}},
 		},
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 	}
 
 	out := Render(doc)
-	for _, want := range []string{"LIVE", "Arsenal", "2", "1", "67'", "2nd Half", "Some Defender (OG)", "updated"} {
+	for _, want := range []string{"LIVE", "Arsenal", "2", "1", "67'", "2nd Half", "Some Defender (OG)", "Shots", "updated"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("Render output missing %q:\n%s", want, out)
 		}

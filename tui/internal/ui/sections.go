@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -95,7 +96,7 @@ func hero(doc *ticker.Document, now time.Time) []string {
 			scoreStyle.Render(scoreText(l.Score.Team)+" — "+scoreText(l.Score.Opponent)) +
 				"  " + dimStyle.Render(strings.Join(detail, ", ")),
 		}
-		return append(lines, eventLines(l.Events)...)
+		return append(append(lines, eventLines(l.Events)...), matchStatLines(l.Stats)...)
 
 	case doc.Mode == "matchday" && doc.Matchday != nil:
 		m := doc.Matchday
@@ -103,7 +104,7 @@ func hero(doc *ticker.Document, now time.Time) []string {
 		if m.FinalScore != nil {
 			lines = append(lines, scoreStyle.Render(
 				"Final: "+scoreText(m.FinalScore.Team)+" — "+scoreText(m.FinalScore.Opponent)))
-			return append(lines, eventLines(m.Events)...)
+			return append(append(lines, eventLines(m.Events)...), matchStatLines(m.Stats)...)
 		}
 		return append(lines, dimStyle.Render("Kick-off: "+kickoffWithCountdown(m.KickoffUTC, now)))
 
@@ -155,6 +156,39 @@ func eventLines(events []ticker.MatchEvent) []string {
 		lines = append(lines, line)
 	}
 	return lines
+}
+
+// matchStatLines lays out both teams' match statistics around a centred
+// label, bolding whichever side is ahead, e.g. "  57%    Possession    43%".
+func matchStatLines(stats []ticker.MatchStat) []string {
+	if len(stats) == 0 {
+		return nil
+	}
+	lines := []string{""}
+	for _, s := range stats {
+		team, opponent := s.Team, s.Opponent
+		if a, b, ok := comparable(team, opponent); ok && a != b && s.Label != "Fouls" &&
+			!strings.HasSuffix(s.Label, "cards") && s.Label != "Offsides" {
+			if a > b {
+				team = scoreStyle.Render(team)
+			} else {
+				opponent = scoreStyle.Render(opponent)
+			}
+		}
+		label := s.Label
+		pad := max(0, 15-ansi.StringWidth(label))
+		label = strings.Repeat(" ", pad/2) + label + strings.Repeat(" ", pad-pad/2)
+		lines = append(lines, padLeft(team, 5)+"  "+dimStyle.Render(label)+"  "+opponent)
+	}
+	return lines
+}
+
+// comparable parses two formatted statistics ("57%", "12") as numbers.
+func comparable(a, b string) (float64, float64, bool) {
+	var x, y float64
+	_, errA := fmt.Sscanf(strings.TrimSuffix(a, "%"), "%g", &x)
+	_, errB := fmt.Sscanf(strings.TrimSuffix(b, "%"), "%g", &y)
+	return x, y, errA == nil && errB == nil
 }
 
 func zoneStyle(zone string) lipgloss.Style {
@@ -298,21 +332,31 @@ func resultLines(matches []ticker.Match, width int) []string {
 }
 
 // leagueLines groups the league's matches under a heading per local day.
-func leagueLines(matches []ticker.LeagueMatch, width int) []string {
-	nameWidth := min(24, max(6, (width-22)/2))
-	var lines []string
-	lastDay := ""
+// Today's matches sit in a box, an empty one when there are none, so the
+// day is easy to find; todayLine is the box's first line.
+func leagueLines(matches []ticker.LeagueMatch, width int, now time.Time) (lines []string, todayLine int) {
+	const statusWidth = 16
+	nameWidth := min(24, max(6, (width-29)/2))
+	inner := max(1, min(width-4, 2*nameWidth+9+statusWidth))
+
+	type day struct {
+		date  time.Time // local midnight
+		lines []string
+	}
+	midnight := func(t time.Time) time.Time {
+		y, m, d := t.Local().Date()
+		return time.Date(y, m, d, 0, 0, 0, 0, time.Local)
+	}
+	today := midnight(now)
+
+	var days []day
 	for _, m := range matches {
 		t, ok := parseUTC(m.KickoffUTC)
 		if !ok {
 			continue
 		}
-		if day := t.Local().Format("Monday, January 2"); day != lastDay {
-			if lastDay != "" {
-				lines = append(lines, "")
-			}
-			lines = append(lines, headingStyle.Render(day))
-			lastDay = day
+		if date := midnight(t); len(days) == 0 || !days[len(days)-1].date.Equal(date) {
+			days = append(days, day{date: date})
 		}
 
 		middle, status := "v", t.Local().Format("3:04 PM")
@@ -330,9 +374,43 @@ func leagueLines(matches []ticker.LeagueMatch, width int) []string {
 		} else {
 			status = dimStyle.Render(status)
 		}
-		lines = append(lines, line+" "+status)
+		days[len(days)-1].lines = append(days[len(days)-1].lines, line+" "+status)
 	}
-	return fit(lines, width)
+	if len(days) == 0 {
+		return nil, 0
+	}
+
+	at := slices.IndexFunc(days, func(d day) bool { return !d.date.Before(today) })
+	if at < 0 {
+		at = len(days)
+	}
+	if at == len(days) || !days[at].date.Equal(today) {
+		days = slices.Insert(days, at, day{date: today, lines: []string{dimStyle.Render("No league matches today")}})
+	}
+
+	for i, d := range days {
+		if i > 0 {
+			lines = append(lines, "")
+		}
+		name := d.date.Format("Monday, January 2")
+		if !d.date.Equal(today) {
+			lines = append(lines, headingStyle.Render(name))
+			for _, line := range d.lines {
+				lines = append(lines, "  "+line)
+			}
+			continue
+		}
+		todayLine = len(lines)
+		label := ansi.Truncate("Today · "+name, max(0, inner-2), "…")
+		dashes := strings.Repeat("─", max(1, inner-1-ansi.StringWidth(label)))
+		lines = append(lines, todayBorderStyle.Render("╭─ ")+todayLabelStyle.Render(label)+todayBorderStyle.Render(" "+dashes+"╮"))
+		side := todayBorderStyle.Render("│")
+		for _, line := range d.lines {
+			lines = append(lines, side+" "+padRight(line, inner)+" "+side)
+		}
+		lines = append(lines, todayBorderStyle.Render("╰"+strings.Repeat("─", inner+2)+"╯"))
+	}
+	return fit(lines, width), todayLine
 }
 
 func newsAge(published string, now time.Time) string {

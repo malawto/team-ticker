@@ -5,7 +5,9 @@ Fetches the configured team's current fixture status from ESPN's
 upcoming/just-finished today ("matchday"), or there's no match today
 ("idle"), and writes the result to ticker.json. Alongside that, in every
 mode, it writes the league table, the team's fixtures and results across all
-competitions, recent/upcoming league scores, and merged ESPN + BBC news.
+competitions, recent/upcoming league scores, merged ESPN + BBC news, and
+season statistics for the team, its players and the league's leaders. Live
+and finished matches also carry both teams' match statistics.
 
 Which team/league to track is configured via the TEAM_ID and LEAGUE
 environment variables (see .env.example) — this module has no team baked in.
@@ -87,6 +89,32 @@ TEAM_SCHEDULE_URL_TEMPLATE = (
     "https://site.api.espn.com/apis/site/v2/sports/soccer/all/teams/"
     "{team_id}/schedule"
 )
+
+ROSTER_URL_TEMPLATE = (
+    "https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/teams/"
+    "{team_id}/roster"
+)
+LEADERS_URL_TEMPLATE = (
+    "https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/statistics"
+)
+SUMMARY_URL_TEMPLATE = (
+    "https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/summary"
+)
+# The only source of whole-season team statistics found; it needs the season
+# year and type, which come from the standings response.
+SEASON_STATS_URL_TEMPLATE = (
+    "https://sports.core.api.espn.com/v2/sports/soccer/leagues/{league}/"
+    "seasons/{year}/types/{season_type}/teams/{team_id}/statistics"
+)
+# Per-player season stats. The roster above lacks minutes played, so this
+# is fetched once per player who has appeared; they change only after a
+# match, so they're refreshed less often than the other extras.
+ATHLETE_STATS_URL_TEMPLATE = (
+    "https://sports.core.api.espn.com/v2/sports/soccer/leagues/{league}/"
+    "seasons/{year}/types/{season_type}/athletes/{athlete_id}/statistics"
+)
+ATHLETE_STATS_TTL_SECONDS = 60 * 60
+LEADERS_LIMIT = 10
 
 # League-wide matches come from the scoreboard one month at a time: ESPN
 # rejects multi-day `dates=YYYYMMDD-YYYYMMDD` ranges with a 400, but
@@ -358,10 +386,12 @@ class ExtrasCache:
         self._clock = clock
         self._entries: dict[str, tuple[float, Any]] = {}
 
-    def get(self, key: str, fetch: Callable[[], Any]) -> Any:
+    def get(
+        self, key: str, fetch: Callable[[], Any], ttl: float = EXTRAS_TTL_SECONDS
+    ) -> Any:
         now = self._clock()
         cached = self._entries.get(key)
-        if cached and now - cached[0] < EXTRAS_TTL_SECONDS:
+        if cached and now - cached[0] < ttl:
             return cached[1]
 
         value = fetch()
@@ -405,6 +435,21 @@ def fetch_extras(
         ),
         "bbc_news": cache.get("bbc_news", lambda: fetch_headlines_xml(session)),
         "bbc_team_news": None,
+        "roster": cache.get(
+            "roster",
+            lambda: fetch_json(
+                session,
+                ROSTER_URL_TEMPLATE.format(league=config.league, team_id=config.team_id),
+            ),
+        ),
+        "leaders": cache.get(
+            "leaders",
+            lambda: fetch_json(
+                session, LEADERS_URL_TEMPLATE.format(league=config.league)
+            ),
+        ),
+        "season_stats": None,
+        "athlete_stats": {},
         "league_months": [
             cache.get(
                 f"league_{month}",
@@ -415,6 +460,23 @@ def fetch_extras(
             for month in league_months(now)
         ],
     }
+    season = season_of(extras["standings"])
+    if season:
+        season_stats_url = SEASON_STATS_URL_TEMPLATE.format(
+            league=config.league, team_id=config.team_id, **season
+        )
+        extras["season_stats"] = cache.get(
+            "season_stats", lambda: fetch_json(session, season_stats_url)
+        )
+        for athlete_id in played_athlete_ids(extras["roster"]):
+            athlete_url = ATHLETE_STATS_URL_TEMPLATE.format(
+                league=config.league, athlete_id=athlete_id, **season
+            )
+            extras["athlete_stats"][athlete_id] = cache.get(
+                f"athlete_{athlete_id}",
+                lambda url=athlete_url: fetch_json(session, url),
+                ttl=ATHLETE_STATS_TTL_SECONDS,
+            )
     if config.bbc_team_slug:
         team_feed = BBC_TEAM_FEED_URL_TEMPLATE.format(slug=config.bbc_team_slug)
         extras["bbc_team_news"] = cache.get(
@@ -921,6 +983,278 @@ def headlines_from_rss(
     return (team_titles + other_titles)[:limit]
 
 
+# --------------------------------------------------------------------------
+# Statistics
+# --------------------------------------------------------------------------
+
+
+def season_of(standings_data: Optional[dict]) -> Optional[dict]:
+    """The season year and type ids the standings are for, as
+    SEASON_STATS_URL_TEMPLATE needs them; None if they're missing."""
+    entries = (standings_data or {}).get("children") or [{}]
+    standings = (entries[0] if isinstance(entries[0], dict) else {}).get("standings")
+    year = _safe_int(((standings_data or {}).get("season") or {}).get("year"))
+    season_type = _safe_int((standings or {}).get("seasonType"))
+    if year is None or season_type is None:
+        return None
+    return {"year": year, "season_type": season_type}
+
+
+def _stat_values(categories: Any) -> dict[str, float]:
+    """Flatten ESPN's categories[].stats[] into {name: value}."""
+    values: dict[str, float] = {}
+    for category in categories if isinstance(categories, list) else []:
+        for stat in (category or {}).get("stats") or []:
+            try:
+                values[stat["name"]] = float(stat.get("value", stat.get("displayValue")))
+            except (KeyError, TypeError, ValueError):
+                continue
+    return values
+
+
+def _flat_stat_values(stats: Any) -> dict[str, float]:
+    """{name: value} from a flat [{"name", "displayValue"}] list, the shape
+    match statistics come in."""
+    return _stat_values([{"stats": stats}])
+
+
+def _count(value: float) -> str:
+    return str(int(round(value)))
+
+
+def _percent(part: float, whole: float) -> str:
+    return f"{100 * part / whole:.0f}%" if whole else ""
+
+
+def season_stat_groups(season_data: Optional[dict], played: int) -> list[dict]:
+    """The team's season numbers, grouped for display.
+
+    Some of ESPN's derived figures are wrong (savePct comes back as .007,
+    draws as 0), so percentages are computed here from the underlying counts,
+    and only counts and per-game averages are taken as given.
+    """
+    stats = _stat_values(((season_data or {}).get("splits") or {}).get("categories"))
+    if not stats:
+        return []
+
+    def count(name: str) -> Optional[tuple[str, str]]:
+        if name not in stats:
+            return None
+        value = stats[name]
+        return _count(value), f"{value / played:.1f}" if played else ""
+
+    def average(name: str) -> Optional[tuple[str, str]]:
+        # ESPN gives expected goals only as a per-game average.
+        if name not in stats:
+            return None
+        return f"{stats[name] * played:.1f}", f"{stats[name]:.2f}"
+
+    def ratio(part: str, whole: str, as_percent: bool = False) -> Optional[tuple[str, str]]:
+        if part not in stats or whole not in stats or not stats[whole]:
+            return None
+        if as_percent:
+            return _percent(stats[part], stats[whole]), ""
+        return f"{_count(stats[part])}/{_count(stats[whole])}", ""
+
+    def difference(plus: str, minus: str) -> Optional[tuple[str, str]]:
+        if plus not in stats or minus not in stats:
+            return None
+        value = stats[plus] - stats[minus]
+        return f"{value:+.0f}", f"{value / played:+.1f}" if played else ""
+
+    def possession() -> Optional[tuple[str, str]]:
+        return (f"{stats['possessionPct']:.1f}%", "") if "possessionPct" in stats else None
+
+    groups = [
+        ("Attack", [
+            ("Goals", count("totalGoals")),
+            ("Expected goals", average("avgExpectedGoals")),
+            ("Shots", count("totalShots")),
+            ("Shots on target", count("shotsOnTarget")),
+            ("Shot accuracy", ratio("shotsOnTarget", "totalShots", as_percent=True)),
+            ("Big chances created", count("bigChanceCreated")),
+            ("Penalties scored", ratio("penaltyKickGoals", "penaltyKickShots")),
+            ("Corners won", count("wonCorners")),
+        ]),
+        ("Possession", [
+            ("Possession", possession()),
+            ("Passes", count("totalPasses")),
+            ("Pass accuracy", ratio("accuratePasses", "totalPasses", as_percent=True)),
+            ("Crosses completed", ratio("accurateCrosses", "totalCrosses")),
+            ("Long balls completed", ratio("accurateLongBalls", "totalLongBalls")),
+        ]),
+        ("Defence", [
+            ("Goals conceded", count("goalsConceded")),
+            ("Expected goals against", average("avgExpectedGoalsConceded")),
+            ("Clean sheets", count("cleanSheet")),
+            ("Shots faced", count("shotsFaced")),
+            ("Saves", count("saves")),
+            ("Tackles won", ratio("effectiveTackles", "totalTackles")),
+            ("Interceptions", count("interceptions")),
+            ("Clearances", count("totalClearance")),
+        ]),
+        ("Discipline", [
+            ("Yellow cards", count("yellowCards")),
+            ("Red cards", count("redCards")),
+            ("Fouls committed", count("foulsCommitted")),
+            ("Fouls won", count("foulsSuffered")),
+            ("Foul differential", difference("foulsSuffered", "foulsCommitted")),
+            ("Offsides", count("offsides")),
+        ]),
+    ]
+    result = []
+    for title, rows in groups:
+        stats_rows = [
+            {"label": label, "value": value[0], "per_game": value[1]}
+            for label, value in rows
+            if value is not None
+        ]
+        if stats_rows:
+            result.append({"title": title, "stats": stats_rows})
+    return result
+
+
+def _roster_appearances(athlete: Any) -> tuple[dict[str, float], int]:
+    splits = ((athlete or {}).get("statistics") or {}).get("splits") or {}
+    stats = _stat_values(splits.get("categories"))
+    return stats, int(stats.get("appearances", 0))
+
+
+def played_athlete_ids(roster_data: Optional[dict]) -> list[str]:
+    """ESPN ids of the squad members who have played this season."""
+    ids = []
+    for athlete in (roster_data or {}).get("athletes") or []:
+        athlete_id = str((athlete or {}).get("id", ""))
+        if athlete_id.isdigit() and _roster_appearances(athlete)[1]:
+            ids.append(athlete_id)
+    return ids
+
+
+def _minutes(athlete_data: Optional[dict]) -> Optional[int]:
+    stats = _stat_values(((athlete_data or {}).get("splits") or {}).get("categories"))
+    return int(stats["minutes"]) if "minutes" in stats else None
+
+
+def players_from_roster(
+    roster_data: Optional[dict], athlete_stats: Optional[dict] = None
+) -> list[dict]:
+    """League stats for every squad member who has played, most appearances
+    first. The roster lists unused players without any statistics. Minutes
+    come from the separate per-player stats, keyed by athlete id; a player
+    whose stats couldn't be fetched gets null minutes."""
+    players = []
+    for athlete in (roster_data or {}).get("athletes") or []:
+        stats, appearances = _roster_appearances(athlete)
+        if not appearances:
+            continue
+        players.append(
+            {
+                "name": _clean(athlete.get("displayName")) or "Unknown",
+                "jersey": _clean(athlete.get("jersey")),
+                # G, D, M or F
+                "position": _clean((athlete.get("position") or {}).get("abbreviation")),
+                "appearances": appearances,
+                "starts": appearances - int(stats.get("subIns", 0)),
+                "minutes": _minutes(
+                    (athlete_stats or {}).get(str(athlete.get("id", "")))
+                ),
+                "goals": int(stats.get("totalGoals", 0)),
+                "assists": int(stats.get("goalAssists", 0)),
+                "shots": int(stats.get("totalShots", 0)),
+                "shots_on_target": int(stats.get("shotsOnTarget", 0)),
+                "yellow_cards": int(stats.get("yellowCards", 0)),
+                "red_cards": int(stats.get("redCards", 0)),
+                "saves": int(stats.get("saves", 0)),
+            }
+        )
+    players.sort(key=lambda player: (-player["appearances"], player["name"]))
+    return players
+
+
+def league_leaders(
+    leaders_data: Optional[dict], team_id: str, limit: int = LEADERS_LIMIT
+) -> dict:
+    """The league's top scorers and assisters."""
+    wanted = {"goalsLeaders": "goals", "assistsLeaders": "assists"}
+    result: dict[str, list] = {"goals": [], "assists": []}
+    for category in (leaders_data or {}).get("stats") or []:
+        key = wanted.get((category or {}).get("name"))
+        if not key:
+            continue
+        for leader in (category.get("leaders") or [])[:limit]:
+            athlete = leader.get("athlete") or {}
+            team = athlete.get("team") or {}
+            value = _safe_int(leader.get("value"))
+            if value is None:
+                continue
+            matches = re.search(r"Matches: (\d+)", leader.get("displayValue") or "")
+            result[key].append(
+                {
+                    "player": _clean(athlete.get("displayName")) or "Unknown",
+                    "team": _clean(team.get("displayName")),
+                    "value": value,
+                    "matches": int(matches.group(1)) if matches else None,
+                    "is_team": str(team.get("id", "")) == str(team_id),
+                }
+            )
+    return result
+
+
+# (key, label, how to show it); see match_stats.
+MATCH_STAT_ROWS = [
+    ("possessionPct", "Possession", "percent"),
+    ("totalShots", "Shots", "count"),
+    ("shotsOnTarget", "On target", "count"),
+    ("wonCorners", "Corners", "count"),
+    ("passAccuracy", "Pass accuracy", "computed"),
+    ("saves", "Saves", "count"),
+    ("foulsCommitted", "Fouls", "count"),
+    ("offsides", "Offsides", "count"),
+    ("yellowCards", "Yellow cards", "count"),
+    ("redCards", "Red cards", "count"),
+]
+
+
+def match_stats(
+    competition: dict, summary_data: Optional[dict], team_id: str
+) -> list[dict]:
+    """Both teams' statistics for one match, as label/team/opponent rows.
+
+    Prefers the match summary's boxscore, which has the full set; falls back
+    to the few statistics the scoreboard itself carries.
+    """
+    by_team: dict[str, dict[str, float]] = {}
+    for entry in ((summary_data or {}).get("boxscore") or {}).get("teams") or []:
+        team = str(((entry or {}).get("team") or {}).get("id", ""))
+        by_team[team] = _flat_stat_values(entry.get("statistics"))
+    if len(by_team) != 2 or str(team_id) not in by_team:
+        by_team = {
+            str((competitor.get("team") or {}).get("id", "")): _flat_stat_values(
+                competitor.get("statistics")
+            )
+            for competitor in competition.get("competitors") or []
+        }
+    team_stats = by_team.pop(str(team_id), {})
+    opponent_stats = next(iter(by_team.values()), {})
+
+    def shown(stats: dict[str, float], key: str, how: str) -> Optional[str]:
+        if how == "computed":
+            if not stats.get("totalPasses"):
+                return None
+            return _percent(stats.get("accuratePasses", 0), stats["totalPasses"])
+        if key not in stats:
+            return None
+        return f"{stats[key]:.0f}%" if how == "percent" else _count(stats[key])
+
+    rows = []
+    for key, label, how in MATCH_STAT_ROWS:
+        team_value = shown(team_stats, key, how)
+        opponent_value = shown(opponent_stats, key, how)
+        if team_value is not None and opponent_value is not None:
+            rows.append({"label": label, "team": team_value, "opponent": opponent_value})
+    return rows
+
+
 def _clean(text: Optional[str]) -> str:
     """Flatten feed text to one plain line: no markup, entities, or control
     characters (consumers print this straight to a terminal)."""
@@ -1094,7 +1428,8 @@ def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
     table = full_table_from_standings(
         extras.get("standings"), team_id, form_by_team_id(matches)
     )
-    team_name = next((row["team"] for row in table if row["is_team"]), None) or (
+    team_row = next((row for row in table if row["is_team"]), None)
+    team_name = (team_row or {}).get("team") or (
         (extras.get("fixtures") or {}).get("team") or {}
     ).get("displayName")
 
@@ -1105,6 +1440,13 @@ def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
         "fixtures": upcoming_fixtures(extras.get("fixtures"), team_id, now),
         "results": recent_results(extras.get("results"), team_id),
         "league_matches": league_scores(matches, now),
+        "season_stats": season_stat_groups(
+            extras.get("season_stats"), (team_row or {}).get("played") or 0
+        ),
+        "players": players_from_roster(
+            extras.get("roster"), extras.get("athlete_stats")
+        ),
+        "leaders": league_leaders(extras.get("leaders"), team_id),
         "news": merge_news(
             news_from_rss(extras.get("bbc_team_news"), is_team=True)
             + news_from_espn(extras.get("espn_team_news"), is_team=True)
@@ -1167,8 +1509,9 @@ def run_once(
         log.info("today's match is in %s, not %s", slug, config.league)
         scoreboard_url = SCOREBOARD_URL_TEMPLATE.format(league=slug)
 
+    scoreboard_data = fetch_scoreboard(session, scoreboard_url)
     mode_result = determine_mode(
-        fetch_scoreboard(session, scoreboard_url),
+        scoreboard_data,
         fixtures_data=extras["fixtures"],
         standings_data=extras["standings"],
         headlines_xml=extras["bbc_news"],
@@ -1177,12 +1520,40 @@ def run_once(
         local_tz=config.local_tz,
     )
     log.info("mode determined: %s", mode_result["mode"])
+    add_match_stats(session, mode_result, scoreboard_data, slug or config.league, config.team_id)
 
     document = build_ticker_document(
         mode_result, build_sections(extras, config.team_id, now)
     )
     write_ticker_json(document, path=config.ticker_json_path)
     return document
+
+
+def add_match_stats(
+    session: requests.Session,
+    mode_result: dict,
+    scoreboard_data: Optional[dict],
+    league: str,
+    team_id: str,
+) -> None:
+    """Add both teams' statistics to a live or finished match's payload.
+
+    The summary is fetched fresh every cycle rather than cached: during a
+    live match that's the point.
+    """
+    mode = mode_result.get("mode")
+    payload = mode_result.get(mode) if mode in ("live", "matchday") else None
+    if payload is None or (mode == "matchday" and "final_score" not in payload):
+        return
+    competition = find_team_competition(scoreboard_data or {}, team_id) or {}
+    summary = None
+    if str(competition.get("id", "")).isdigit():
+        summary = fetch_json(
+            session,
+            SUMMARY_URL_TEMPLATE.format(league=league),
+            params={"event": competition["id"]},
+        )
+    payload["stats"] = match_stats(competition, summary, team_id)
 
 
 def run() -> dict:

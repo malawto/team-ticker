@@ -105,6 +105,15 @@ knowledge:
 - **Scores have two shapes**: strings on the scoreboard endpoint,
   `{"value": 2.0, ...}` objects on the team schedule. Not-yet-played
   scoreboard matches report `"0"`, not null.
+- **Season statistics come from a different host**:
+  `sports.core.api.espn.com/v2/.../seasons/<year>/types/<type>/teams/<id>/statistics`,
+  with the year and type read from the standings response. Some of its
+  derived values are wrong (save percentage `.007`, draws `0`), so the poller
+  computes percentages from the underlying counts instead.
+- **Player stats on the team roster are league-only**; the roster endpoint
+  rejects `all` as the league slug. It also lacks minutes played, so the
+  poller fetches `.../seasons/<year>/types/<type>/athletes/<id>/statistics`
+  on the same host for each player who has appeared, at most hourly.
 - **Own goals are credited to the team they count for**, while the player
   named belongs to the other side.
 - **A claimed `curl`-vs-`requests` blocking difference did not reproduce.**
@@ -191,6 +200,20 @@ if its source is unavailable. `idle` also carries `table`, `full_table` and
       "kickoff_utc": "2026-12-14T20:00Z", "state": "post", "status_detail": "FT",
       "is_team": false }
   ],
+  "season_stats": [
+    { "title": "Attack", "stats": [
+      { "label": "Expected goals", "value": "28.1", "per_game": "1.75" } ] }
+  ],
+  "players": [
+    { "name": "Alexander Isak", "jersey": "9", "position": "F", "appearances": 15,
+      "starts": 15, "minutes": 1236, "goals": 7, "assists": 0, "shots": 42, "shots_on_target": 18,
+      "yellow_cards": 1, "red_cards": 0, "saves": 0 }
+  ],
+  "leaders": {
+    "goals": [ { "player": "Erling Haaland", "team": "Manchester City", "value": 15,
+                 "matches": 16, "is_team": false } ],
+    "assists": [ ... ]
+  },
   "news": [
     { "title": "...", "summary": "...", "url": "https://...", "source": "BBC",
       "published": "2026-12-21T12:01:07Z", "is_team": true }
@@ -209,7 +232,8 @@ top-level key to match:
   "opponent": "...", "home_away": "home",
   "score": { "team": 2, "opponent": 1 },
   "clock": "67'", "period": 2, "status_detail": "2nd Half",
-  "events": [ { "kind": "goal", "clock": "37'", "player": "...", "side": "team" } ]
+  "events": [ { "kind": "goal", "clock": "37'", "player": "...", "side": "team" } ],
+  "stats": [ { "label": "Possession", "team": "58%", "opponent": "42%" } ]
 }}
 ```
 
@@ -221,7 +245,7 @@ top-level key to match:
 ```
 
 `matchday` gets a `final_score` key instead of `kickoff_utc` once the match
-has finished, plus the same `events` list as `live`. `kind` is `goal`,
+has finished, plus the same `events` and `stats` lists as `live`. `kind` is `goal`,
 `penalty`, `own_goal` or `red_card`.
 
 </details>
@@ -237,9 +261,13 @@ running backend and refreshes itself every minute.
 | 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions |
-| 5 Scores | League matches from the last 8 days and next 10, opening at today |
+| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches) |
+| 6 Stats | Team season stats, the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined), and the league's top scorers and assists |
 
-Keys: `1`–`5` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
+During and after a match, Overview also shows both teams' match stats
+(possession, shots, corners, passing, cards) under the score.
+
+Keys: `1`–`6` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
 `g`/`G` to scroll, `r` to refresh, `q` to quit. In News, `enter` opens the
 story in your browser and `t` toggles team news only.
 
@@ -261,7 +289,7 @@ go build -o team-ticker-view .
 ```sh
 cd tui
 ./build-deb.sh
-sudo apt install ./team-ticker-view_0.2.0_amd64.deb
+sudo apt install ./team-ticker-view_0.3.2_amd64.deb
 ```
 
 Installs `team-ticker-view` to `/usr/bin` for all users on the machine.

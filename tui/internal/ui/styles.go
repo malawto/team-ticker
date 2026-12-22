@@ -20,6 +20,16 @@ var (
 			Bold(true).
 			Foreground(fgColor)
 
+	// The squad table header of the column it's sorted by.
+	sortedColumnStyle = lipgloss.NewStyle().
+				Bold(true).
+				Underline(true).
+				Foreground(fgColor)
+
+	// The box around today on the scores tab.
+	todayBorderStyle = lipgloss.NewStyle().Foreground(matchdayColor)
+	todayLabelStyle  = lipgloss.NewStyle().Bold(true).Foreground(matchdayColor)
+
 	dimStyle = lipgloss.NewStyle().
 			Foreground(dimColor)
 
