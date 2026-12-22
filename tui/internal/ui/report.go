@@ -105,7 +105,7 @@ func reportEventLines(r ticker.MatchReport) []string {
 	return lines
 }
 
-// reportStatLines puts both clubs' figures side by side, the better in bold.
+// reportStatLines puts both clubs' figures side by side, the better in green.
 func reportStatLines(r ticker.MatchReport) []string {
 	if len(r.Stats) == 0 {
 		return nil
@@ -118,9 +118,9 @@ func reportStatLines(r ticker.MatchReport) []string {
 		home, away := s.Home, s.Away
 		switch s.Ahead {
 		case "home":
-			home = scoreStyle.Render(home)
+			home = winStyle.Render(home)
 		case "away":
-			away = scoreStyle.Render(away)
+			away = winStyle.Render(away)
 		}
 		lines = append(lines, row(s.Label, home, away))
 	}
