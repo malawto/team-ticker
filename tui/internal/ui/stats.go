@@ -40,7 +40,7 @@ func statsLines(d *ticker.Document, width, sortBy int) []string {
 	if d.Team != "" {
 		title = d.Team + " season · " + only
 	}
-	season := seasonBlock(d.SeasonStats, d.LeagueAverages, width)
+	season := seasonBlock(d, d.SeasonStats, width)
 
 	var leaders []string
 	scorers := leaderLines("Top scorers", d.Leaders.Goals, width)
@@ -70,37 +70,59 @@ func leagueOnly(d *ticker.Document) string {
 }
 
 // seasonBlock lays out season stat groups, in two columns when there's room.
-func seasonBlock(groups, averages []ticker.StatGroup, width int) []string {
+func seasonBlock(d *ticker.Document, groups []ticker.StatGroup, width int) []string {
 	need := 110
-	if len(averages) > 0 {
+	if len(d.LeagueAverages) > 0 || len(d.Teams) > 1 {
 		need = 2*statGroupWidth + 3
 	}
+	var lines []string
 	if width >= need && len(groups) > 1 {
 		half := (len(groups) + 1) / 2
 		colWidth := (width - 3) / 2
-		return columns(statGroupLines(groups[:half], averages, colWidth),
-			statGroupLines(groups[half:], averages, colWidth), colWidth)
+		lines = columns(statGroupLines(d, groups[:half], colWidth),
+			statGroupLines(d, groups[half:], colWidth), colWidth)
+	} else {
+		lines = statGroupLines(d, groups, width)
 	}
-	return statGroupLines(groups, averages, width)
+	if len(lines) > 0 && len(d.Teams) > 1 {
+		note := "Rank is per game or by percentage, 1st being best (most, for saves, interceptions and clearances); = is a tie."
+		lines = append(lines, "")
+		for _, l := range wrap(note, width) {
+			lines = append(lines, dimStyle.Render(l))
+		}
+	}
+	return lines
 }
 
-// statGroupWidth is a stat group's width with the league average column.
-const statGroupWidth = 24 + 9 + 10 + 11
+// Stat group column widths, and their total with every column shown.
+const (
+	statLabelWidth   = 23
+	statValueWidth   = 9
+	statPerGameWidth = 9
+	statRankWidth    = 6
+	statAverageWidth = 11
+	statGroupWidth   = statLabelWidth + statValueWidth + statPerGameWidth + statRankWidth + statAverageWidth
+)
 
-// statGroupLines shows each figure with its per-game rate and, when given,
-// the league average; a figure better than average is green, worse is red.
-func statGroupLines(groups, averages []ticker.StatGroup, width int) []string {
+// statGroupLines shows each figure with its per-game rate (or percentage)
+// and, when known, its league rank and the league average; a figure better
+// than average is green, worse is red.
+func statGroupLines(d *ticker.Document, groups []ticker.StatGroup, width int) []string {
+	averages, ranked := d.LeagueAverages, len(d.Teams) > 1
 	var sections [][]string
 	for _, g := range groups {
-		head := padRight(g.Title, 24) + padLeft("Total", 9) + padLeft("Per game", 10)
+		head := padRight(g.Title, statLabelWidth) + padLeft("Total", statValueWidth) + padLeft("Per game", statPerGameWidth)
+		if ranked {
+			head += padLeft("Rank", statRankWidth)
+		}
 		if len(averages) > 0 {
-			head += padLeft("League avg", 11)
+			head += padLeft("League avg", statAverageWidth)
 		}
 		lines := []string{dimStyle.Render(head)}
 		for _, s := range g.Stats {
-			value := padLeft(s.Value, 9)
+			value := padLeft(s.Value, statValueWidth)
 			avg, ok := findStat(averages, g.Title, s.Label)
-			if ok && shown(s) != shown(avg) {
+			if ok && averageText(s, true) != averageText(avg, true) {
 				switch better(s, avg) {
 				case 1:
 					value = winStyle.Render(value)
@@ -108,9 +130,16 @@ func statGroupLines(groups, averages []ticker.StatGroup, width int) []string {
 					value = lossStyle.Render(value)
 				}
 			}
-			line := padRight(s.Label, 24) + value + dimStyle.Render(padLeft(s.PerGame, 10))
+			perGame := padLeft(s.PerGame, statPerGameWidth)
+			if pct := percentText(s); pct != "" {
+				perGame = padRight(" ("+pct+")", statPerGameWidth)
+			}
+			line := padRight(s.Label, statLabelWidth) + value + dimStyle.Render(perGame)
+			if ranked {
+				line += padLeft(rankText(d.Teams, g.Title, s), statRankWidth)
+			}
 			if len(averages) > 0 {
-				line += dimStyle.Render(padLeft(averageText(avg, ok), 11))
+				line += dimStyle.Render(padLeft(averageText(avg, ok), statAverageWidth))
 			}
 			lines = append(lines, line)
 		}
@@ -119,10 +148,55 @@ func statGroupLines(groups, averages []ticker.StatGroup, width int) []string {
 	return fit(joinSections(sections...), width)
 }
 
+// percentText is the success rate of a completed/attempted figure that's
+// shown with one, e.g. "22%" for 74/333 crosses, or "" for other figures.
+func percentText(s ticker.StatRow) string {
+	switch s.Label {
+	case "Crosses completed", "Long balls completed":
+		if s.Number != nil {
+			return fmt.Sprintf("%.0f%%", *s.Number)
+		}
+	}
+	return ""
+}
+
+// rankText is where a figure stands among the league's clubs, e.g. "3rd",
+// or "=3rd" when level with another. Where neither direction is better, the
+// highest ranks first. It's "" when the figure can't be compared.
+func rankText(teams map[string]ticker.TeamPage, title string, s ticker.StatRow) string {
+	if s.Number == nil {
+		return ""
+	}
+	rank, level, compared := 1, 0, 0
+	for _, t := range teams {
+		other, ok := findStat(t.SeasonStats, title, s.Label)
+		if !ok || other.Number == nil {
+			continue
+		}
+		compared++
+		switch {
+		case *other.Number == *s.Number:
+			level++ // includes the club itself
+		case (*other.Number < *s.Number) == (s.Better == "low"):
+			rank++
+		}
+	}
+	if compared < 2 {
+		return ""
+	}
+	if level > 1 {
+		return "=" + ordinal(rank)
+	}
+	return ordinal(rank)
+}
+
 // averageText is a league average in comparable form, or "" when missing.
 func averageText(avg ticker.StatRow, ok bool) string {
 	if !ok {
 		return ""
+	}
+	if pct := percentText(avg); pct != "" {
+		return pct
 	}
 	return shown(avg)
 }

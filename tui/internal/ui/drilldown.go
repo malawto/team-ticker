@@ -48,7 +48,7 @@ func standingText(r ticker.TableRow) string {
 }
 
 // teamPageLines is one club's page: where it stands, its season stats
-// against the league average, and its squad.
+// with league ranks and averages, and its squad.
 func teamPageLines(d *ticker.Document, teamID string, width, sortBy int) []string {
 	page, ok := d.Teams[teamID]
 	if !ok {
@@ -61,7 +61,7 @@ func teamPageLines(d *ticker.Document, teamID string, width, sortBy int) []strin
 	only := leagueOnly(d)
 	return joinSections(
 		section(page.Name, top),
-		section("Season · "+only, seasonBlock(page.SeasonStats, d.LeagueAverages, width)),
+		section("Season · "+only, seasonBlock(d, page.SeasonStats, width)),
 		section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(page.Players, width, sortBy)),
 	)
 }
@@ -85,7 +85,13 @@ func compareLines(d *ticker.Document, match ticker.LeagueMatch, width int) []str
 		return section(title, append(head, "", dimStyle.Render("No season stats for one of these teams yet.")))
 	}
 
-	const labelWidth, colWidth = 24, 10
+	const labelWidth = 24
+	colWidth := 10
+	// With room, completed/attempted figures get their percentage too.
+	withPercent := width >= labelWidth+3*14+1
+	if withPercent {
+		colWidth = 14
+	}
 	showAverage := len(d.LeagueAverages) > 0 && width >= labelWidth+3*colWidth+1
 	abbreviation := func(p ticker.TeamPage) string {
 		if p.Abbreviation != "" {
@@ -151,6 +157,9 @@ func compareLines(d *ticker.Document, match ticker.LeagueMatch, width int) []str
 			case -1:
 				y = scoreStyle.Render(y)
 			}
+			if withPercent {
+				x, y = withPercentage(x, a), withPercentage(y, b)
+			}
 			avg, okAvg := findStat(d.LeagueAverages, g.Title, a.Label)
 			lines = append(lines, row(a.Label, x, y, averageText(avg, okAvg)))
 		}
@@ -170,6 +179,13 @@ func shown(s ticker.StatRow) string {
 		return s.PerGame
 	}
 	return s.Value
+}
+
+func withPercentage(text string, s ticker.StatRow) string {
+	if pct := percentText(s); pct != "" {
+		return text + " (" + pct + ")"
+	}
+	return text
 }
 
 func btoi(b bool) int {

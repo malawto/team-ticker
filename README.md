@@ -273,11 +273,11 @@ running backend and refreshes itself every minute.
 | Tab | Shows |
 |---|---|
 | 1 Overview | Current or next match, table, fixtures, results, top news |
-| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones; `enter` opens the selected club's season stats against the league average, and its squad |
+| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones; `enter` opens the selected club's season stats with league ranks and averages, and its squad |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions |
 | 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` compares the selected match's two clubs side by side, with the league average |
-| 6 Stats | Team season stats against the league average (green better, red worse), the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined), and the league's top scorers and assists |
+| 6 Stats | Team season stats with each figure's league rank and the league average (green better, red worse), the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined), and the league's top scorers and assists |
 
 During and after a match, Overview also shows both teams' match stats
 (possession, shots, corners, passing, cards) under the score.
