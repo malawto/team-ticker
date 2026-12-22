@@ -277,12 +277,13 @@ running backend and refreshes itself every minute.
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions |
 | 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` compares the selected match's two clubs side by side, with the league average |
-| 6 Stats | Team season stats with each figure's league rank and the league average (green better, red worse), the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined), and the league's top scorers and assists |
+| 6 Team Stats | Team season stats with each figure's league rank and the league average (green better, red worse), and the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined) |
+| 7 League Stats | The league's top scorers and assists, and every club ranked by any team stat (goals, fouls, foul differential, ...): `↑`/`↓` pick a category, `PgUp`/`PgDn` scroll the ranking |
 
 During and after a match, Overview also shows both teams' match stats
 (possession, shots, corners, passing, cards) under the score.
 
-Keys: `1`–`6` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
+Keys: `1`–`7` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
 `g`/`G` to scroll, `r` to refresh, `q` to quit. In News, `enter` opens the
 story in your browser and `t` toggles team news only. In Table and Scores,
 `↑`/`↓` select a row and `enter` opens its page; `esc` goes back.

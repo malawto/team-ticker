@@ -471,3 +471,56 @@ func TestCompletionPercentages(t *testing.T) {
 		}
 	}
 }
+
+func TestApp_LeagueStats(t *testing.T) {
+	m := send(loaded(100, 40), key("7"))
+	view := ansi.Strip(m.View())
+	for _, want := range []string{"7 League Stats", "Top scorers", "Top assists", "Fouls committed", "Erling Haaland"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("league stats missing %q:\n%s", want, view)
+		}
+	}
+	order := func(m model, first, second string) {
+		t.Helper()
+		// The first three lines are the banner and tab bar.
+		body := strings.Join(strings.Split(ansi.Strip(m.View()), "\n")[3:], "\n")
+		i, j := strings.Index(body, first), strings.Index(body, second)
+		if i < 0 || j < 0 || i > j {
+			t.Errorf("want %q before %q:\n%s", first, second, body)
+		}
+	}
+	m = send(m, key("j"), key("j"))
+	order(m, "Goals · highest first", "Team 1")
+	order(m, "1st  Team 1", "2nd  Liverpool")
+	order(m, "2nd  Liverpool", "League average")
+	// Fewer fouls is better; the end key stops at the last category.
+	m = send(m, key("G"))
+	order(m, "Fouls committed · lowest first", "1st  Team 1")
+	if m.categoryIndex != 3 {
+		t.Errorf("last category is %d", m.categoryIndex)
+	}
+
+	// Too short for the ranking: paging scrolls it, and changing category
+	// goes back to the top.
+	m = send(loaded(60, 7), key("7"), key("G"), key("pgdown"))
+	if m.offsets[tabLeagueStats] == 0 || m.categoryIndex != 3 {
+		t.Errorf("paging: offset %d, category %d", m.offsets[tabLeagueStats], m.categoryIndex)
+	}
+	if m = send(m, key("k")); m.offsets[tabLeagueStats] != 0 || m.categoryIndex != 2 {
+		t.Errorf("after k: offset %d, category %d", m.offsets[tabLeagueStats], m.categoryIndex)
+	}
+
+	// An older backend sends neither leaders nor other clubs.
+	empty := testDoc()
+	empty.Leaders, empty.Teams = ticker.Leaders{}, nil
+	if m = send(m, docMsg{doc: empty}, key("j")); !strings.Contains(m.View(), "Nothing here yet") {
+		t.Errorf("empty league stats:\n%s", ansi.Strip(m.View()))
+	}
+}
+
+func TestApp_AllTabsNamedIn80Columns(t *testing.T) {
+	bar := ansi.Strip(loaded(80, 24).tabBar())
+	if ansi.StringWidth(bar) > 80 || !strings.Contains(bar, "7 League Stats") {
+		t.Errorf("tab bar %d wide: %q", ansi.StringWidth(bar), bar)
+	}
+}
