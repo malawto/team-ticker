@@ -643,3 +643,18 @@ func TestReportStatLines_BetterFigureIsGreen(t *testing.T) {
 		}
 	}
 }
+
+func TestApp_FooterShowsVersion(t *testing.T) {
+	m := loaded(120, 24)
+	m.version = "1.2.3"
+	lines := strings.Split(ansi.Strip(m.View()), "\n")
+	last := lines[len(lines)-1]
+	if !strings.Contains(last, "q quit  ") || !strings.HasSuffix(last, "  v1.2.3") || ansi.StringWidth(last) != 120 {
+		t.Errorf("footer: %q", last)
+	}
+	// Too narrow: the keys keep their place and the version is left out.
+	m = send(m, tea.WindowSizeMsg{Width: 40, Height: 24})
+	if view := ansi.Strip(m.View()); strings.Contains(view, "v1.2") {
+		t.Errorf("version squeezed in:\n%s", view)
+	}
+}

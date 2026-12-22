@@ -292,7 +292,8 @@ During and after a match, Overview also shows both teams' match stats
 
 Keys: `1`–`7` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
 `g`/`G` to scroll, `r` to refresh, `q` to quit. In News, `enter` opens the
-story in your browser and `t` toggles team news only. In Table, Fixtures and Scores,
+story in your browser and `t` toggles team news only. The version is in the
+bottom right corner when the window has room for it. In Table, Fixtures and Scores,
 `↑`/`↓` select a row and `enter` opens its page; `esc` goes back.
 
 ### Installing
