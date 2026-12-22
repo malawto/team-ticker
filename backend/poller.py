@@ -117,6 +117,11 @@ ATHLETE_STATS_TTL_SECONDS = 60 * 60
 # Every other club's season stats and squad, for the drill-downs and league
 # averages: 40 requests, so refreshed hourly like the per-player stats.
 OTHER_TEAMS_TTL_SECONDS = 60 * 60
+# Match reports (events and statistics) for recent finished matches: about
+# 30, each its own request. They rarely change once a match is well over, but
+# ESPN corrects details in the first hours.
+MATCH_REPORT_TTL_SECONDS = 3 * 60 * 60
+MATCH_REPORT_SETTLES_AFTER = timedelta(hours=6)  # from kickoff
 LEADERS_LIMIT = 10
 
 # League-wide matches come from the scoreboard one month at a time: ESPN
@@ -455,6 +460,7 @@ def fetch_extras(
         "athlete_stats": {},
         "team_stats": {},
         "team_rosters": {},
+        "match_reports": {},
         "league_months": [
             cache.get(
                 f"league_{month}",
@@ -505,6 +511,21 @@ def fetch_extras(
         team_feed = BBC_TEAM_FEED_URL_TEMPLATE.format(slug=config.bbc_team_slug)
         extras["bbc_team_news"] = cache.get(
             "bbc_team_news", lambda: fetch_headlines_xml(session, team_feed)
+        )
+    # Only the condensed report is cached: a raw summary is about 400 KB.
+    for event_id, kickoff in finished_matches(extras, config.team_id, now).items():
+        settled = now - kickoff > MATCH_REPORT_SETTLES_AFTER
+        extras["match_reports"][event_id] = cache.get(
+            f"match_report_{event_id}",
+            lambda event_id=event_id: match_report(
+                fetch_json(
+                    session,
+                    # "all" finds a match in any competition.
+                    SUMMARY_URL_TEMPLATE.format(league="all"),
+                    params={"event": event_id},
+                )
+            ),
+            ttl=MATCH_REPORT_TTL_SECONDS if settled else EXTRAS_TTL_SECONDS,
         )
     return extras
 
@@ -700,7 +721,9 @@ def team_matches(data: Optional[dict], team_id: str) -> list[dict]:
             opponent_name = _team_name(opponent)
             matches.append(
                 {
+                    "event_id": str(event.get("id") or ""),
                     "opponent": opponent_name,
+                    "opponent_id": str(((opponent or {}).get("team") or {}).get("id", "")),
                     "opponent_abbreviation": ((opponent or {}).get("team") or {}).get(
                         "abbreviation"
                     )
@@ -726,8 +749,8 @@ def upcoming_fixtures(
 ) -> list[dict]:
     """This team's not-yet-started matches, soonest first."""
     keys = (
-        "opponent", "opponent_abbreviation", "home_away", "kickoff_utc",
-        "competition", "venue",
+        "event_id", "opponent", "opponent_id", "opponent_abbreviation", "home_away",
+        "kickoff_utc", "competition", "venue",
     )
     return [
         {key: match[key] for key in keys}
@@ -742,8 +765,8 @@ def recent_results(
     """This team's finished matches, most recent first. Matches without a
     score (postponed, abandoned) are skipped."""
     keys = (
-        "opponent", "opponent_abbreviation", "home_away", "kickoff_utc",
-        "competition", "venue", "score",
+        "event_id", "opponent", "opponent_id", "opponent_abbreviation", "home_away",
+        "kickoff_utc", "competition", "venue", "score",
     )
     results = [
         {key: match[key] for key in keys}
@@ -808,6 +831,7 @@ def league_matches(months: list[Optional[dict]], team_id: str) -> list[dict]:
             ids = [str((side.get("team") or {}).get("id", "")) for side in (home, away)]
             status_type = (competition.get("status") or {}).get("type") or {}
             matches[str(event.get("id") or f"{event['date']}-{ids}")] = {
+                "event_id": str(event.get("id") or ""),
                 "home_id": ids[0],
                 "away_id": ids[1],
                 "home": _team_name(home),
@@ -843,7 +867,7 @@ def league_scores(matches: list[dict], now: datetime) -> list[dict]:
     earliest = now - timedelta(days=LEAGUE_SCORES_PAST_DAYS)
     latest = now + timedelta(days=LEAGUE_SCORES_FUTURE_DAYS)
     keys = (
-        "home", "away", "home_id", "away_id", "home_score", "away_score",
+        "event_id", "home", "away", "home_id", "away_id", "home_score", "away_score",
         "kickoff_utc", "state", "status_detail", "is_team",
     )
     return [
@@ -1360,6 +1384,173 @@ def match_stats(
     return rows
 
 
+def finished_matches(extras: dict, team_id: str, now: datetime) -> dict[str, datetime]:
+    """Kickoff by event id of every finished match the document shows: the
+    league's recent scores and the team's results in all competitions."""
+    recent = league_matches(extras.get("league_months") or [], team_id)
+    shown = [
+        match for match in league_scores(recent, now)
+        if match["state"] == "post" and match["home_score"] is not None
+    ] + recent_results(extras.get("results"), team_id)
+    return {
+        match["event_id"]: _parse_utc(match["kickoff_utc"])
+        for match in shown
+        if match["event_id"].isdigit()
+    }
+
+
+# (label, how, stat, total, which way is better); see report_stats.
+REPORT_STAT_ROWS = [
+    ("Possession", "percent", "possessionPct", None, "high"),
+    ("Shots", "count", "totalShots", None, "high"),
+    ("Shots on target", "count", "shotsOnTarget", None, "high"),
+    ("Blocked shots", "count", "blockedShots", None, None),
+    ("Corners", "count", "wonCorners", None, "high"),
+    ("Penalties scored", "ratio", "penaltyKickGoals", "penaltyKickShots", None),
+    ("Passes completed", "ratio", "accuratePasses", "totalPasses", "high"),
+    ("Crosses completed", "ratio", "accurateCrosses", "totalCrosses", "high"),
+    ("Long balls completed", "ratio", "accurateLongBalls", "totalLongBalls", "high"),
+    ("Tackles won", "ratio", "effectiveTackles", "totalTackles", "high"),
+    ("Interceptions", "count", "interceptions", None, None),
+    ("Clearances", "count", "totalClearance", None, None),
+    ("Saves", "count", "saves", None, None),
+    ("Fouls committed", "count", "foulsCommitted", None, "low"),
+    ("Yellow cards", "count", "yellowCards", None, "low"),
+    ("Red cards", "count", "redCards", None, "low"),
+    ("Offsides", "count", "offsides", None, "low"),
+]
+
+
+def report_stats(home: dict[str, float], away: dict[str, float]) -> list[dict]:
+    """Label/home/away rows for one match; `ahead` is the side with the
+    better figure, or "" when level or neither is clearly better. Ratios
+    compare by success rate."""
+    rows = []
+    for label, how, key, total, better in REPORT_STAT_ROWS:
+        needed = {key, total} - {None}
+        if not needed <= set(home) or not needed <= set(away):
+            continue
+        if how == "ratio" and not home[total] and not away[total]:
+            continue  # e.g. no penalties
+        shown, numbers = [], []
+        for stats in (home, away):
+            if how == "ratio":
+                text = f"{_count(stats[key])}/{_count(stats[total])}"
+                if stats[total]:
+                    text += f" ({_percent(stats[key], stats[total])})"
+                shown.append(text)
+                numbers.append(stats[key] / stats[total] if stats[total] else None)
+            else:
+                shown.append(
+                    f"{stats[key]:.0f}%" if how == "percent" else _count(stats[key])
+                )
+                numbers.append(stats[key])
+        ahead = ""
+        if better and None not in numbers and numbers[0] != numbers[1]:
+            ahead = "home" if (numbers[0] > numbers[1]) == (better == "high") else "away"
+        rows.append({"label": label, "home": shown[0], "away": shown[1], "ahead": ahead})
+    return rows
+
+
+def report_events(key_events: Any, sides: dict[str, str]) -> list[dict]:
+    """The match's log: goals with the score after each, cards, missed
+    penalties, substitutions and half-time. `sides` maps team id to "home" or
+    "away". A goal's side is who it counts for, as in match_events."""
+    events = []
+    score = {"home": 0, "away": 0}
+    for event in key_events or []:
+        slug = str((event.get("type") or {}).get("type") or "")
+        side = sides.get(str((event.get("team") or {}).get("id", "")), "")
+        if event.get("shootout"):
+            continue
+        if event.get("scoringPlay"):
+            kind = {"own-goal": "own_goal", "penalty---scored": "penalty"}.get(slug, "goal")
+            if side:
+                score[side] += 1
+        elif slug.startswith("penalty---"):
+            kind = "penalty_saved" if slug.endswith("saved") else "penalty_missed"
+        elif slug in ("yellow-card", "red-card", "substitution"):
+            kind = slug.replace("-", "_")
+        elif slug == "halftime":
+            kind = "half_time"
+        else:
+            continue
+        # Scorer then assist, or the player coming on then the one going off.
+        names = [
+            ((person or {}).get("athlete") or {}).get("displayName") or ""
+            for person in event.get("participants") or []
+        ] + ["", ""]
+        events.append(
+            {
+                "kind": kind,
+                "clock": (event.get("clock") or {}).get("displayValue") or "",
+                "side": side,
+                "player": names[0],
+                "other_player": names[1],
+                "home_score": score["home"],
+                "away_score": score["away"],
+            }
+        )
+    return events
+
+
+def match_report(summary: Optional[dict]) -> Optional[dict]:
+    """A finished match's log and statistics, condensed from ESPN's match
+    summary; None if the summary is missing or has neither."""
+    header = (summary or {}).get("header") or {}
+    competition = (header.get("competitions") or [{}])[0]
+    competitors = {
+        competitor.get("homeAway"): competitor
+        for competitor in competition.get("competitors") or []
+    }
+    if not {"home", "away"} <= set(competitors):
+        return None
+    ids = {
+        side: str((competitors[side].get("team") or {}).get("id", ""))
+        for side in ("home", "away")
+    }
+    by_team = {
+        str(((entry or {}).get("team") or {}).get("id", "")): _flat_stat_values(
+            entry.get("statistics")
+        )
+        for entry in (summary.get("boxscore") or {}).get("teams") or []
+    }
+    events = report_events(
+        summary.get("keyEvents"), {ids["home"]: "home", ids["away"]: "away"}
+    )
+    stats = report_stats(by_team.get(ids["home"], {}), by_team.get(ids["away"], {}))
+    if not events and not stats:
+        return None
+
+    game = summary.get("gameInfo") or {}
+    referee = next(
+        (
+            official.get("displayName") or ""
+            for official in game.get("officials") or []
+            if (official.get("position") or {}).get("name") == "Referee"
+        ),
+        "",
+    )
+    shootout = {
+        side: _safe_int(competitors[side].get("shootoutScore")) for side in ("home", "away")
+    }
+    return {
+        "competition": (header.get("league") or {}).get("name") or "",
+        "status_detail": ((competition.get("status") or {}).get("type") or {}).get(
+            "shortDetail"
+        )
+        or "",
+        "home_abbreviation": (competitors["home"].get("team") or {}).get("abbreviation") or "",
+        "away_abbreviation": (competitors["away"].get("team") or {}).get("abbreviation") or "",
+        "shootout": None if None in shootout.values() else shootout,
+        "venue": (game.get("venue") or {}).get("fullName") or "",
+        "attendance": _safe_int(game.get("attendance")) or None,
+        "referee": referee,
+        "events": events,
+        "stats": stats,
+    }
+
+
 def _clean(text: Optional[str]) -> str:
     """Flatten feed text to one plain line: no markup, entities, or control
     characters (consumers print this straight to a terminal)."""
@@ -1550,6 +1741,11 @@ def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
         "fixtures": upcoming_fixtures(extras.get("fixtures"), team_id, now),
         "results": recent_results(extras.get("results"), team_id),
         "league_matches": league_scores(matches, now),
+        "match_reports": {
+            event_id: report
+            for event_id, report in (extras.get("match_reports") or {}).items()
+            if report
+        },
         "season_stats": season_stat_groups(
             extras.get("season_stats"), (team_row or {}).get("played") or 0
         ),

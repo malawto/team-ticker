@@ -63,6 +63,7 @@ type model struct {
 	playerSort    int // index into playerSorts
 	tableIndex    int // selected row on the table tab
 	scoresIndex   int // selected match on the scores tab
+	fixtureIndex  int // selected match on the fixtures tab, see ownMatches
 	categoryIndex int // selected category on the league stats tab
 
 	detail       *detailView // open page over the current tab, if any
@@ -150,6 +151,7 @@ func (m model) withDoc(doc *ticker.Document) model {
 				m.tableIndex = i
 			}
 		}
+		m.keepOwnMatch(doc)
 		if m.scoresIndex < len(m.doc.LeagueMatches) {
 			old := m.doc.LeagueMatches[m.scoresIndex]
 			if i := slices.IndexFunc(doc.LeagueMatches, func(x ticker.LeagueMatch) bool {
@@ -249,7 +251,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 // openDetail opens the selected club's page from the table, or the selected
-// match's comparison from the scores.
+// match's report or comparison from the scores or fixtures.
 func (m *model) openDetail() {
 	if m.doc == nil || m.detail != nil {
 		return
@@ -265,6 +267,9 @@ func (m *model) openDetail() {
 	case m.tab == tabScores && m.scoresIndex < len(m.doc.LeagueMatches):
 		match := m.doc.LeagueMatches[m.scoresIndex]
 		m.detail = &detailView{match: &match}
+	case m.tab == tabFixtures:
+		m.openOwnMatch()
+		return
 	default:
 		return
 	}
@@ -281,6 +286,8 @@ func (m *model) move(delta int) {
 		m.tableIndex += delta
 	case m.tab == tabScores:
 		m.scoresIndex += delta
+	case m.tab == tabFixtures:
+		m.fixtureIndex += delta
 	case m.tab == tabLeagueStats:
 		m.categoryIndex += delta
 		m.offsets[tabLeagueStats] = 0
@@ -340,6 +347,13 @@ func (m model) clamped() model {
 		m.scoresIndex = max(0, min(m.scoresIndex, len(m.doc.LeagueMatches)-1))
 		if _, _, at := leagueLines(m.doc.LeagueMatches, m.width, now, -1); m.scoresIndex < len(at) {
 			m.offsets[tabScores] = keepVisible(m.offsets[tabScores], at[m.scoresIndex], m.bodyHeight())
+		}
+	case tabFixtures:
+		m.fixtureIndex = max(0, min(m.fixtureIndex, len(ownMatches(m.doc))-1))
+		_, at := fixturesTabLines(m.doc, m.width, m.fixtureIndex)
+		m.offsets[tabFixtures] = keepVisible(m.offsets[tabFixtures], at, m.bodyHeight())
+		if at == 1 {
+			m.offsets[tabFixtures] = 0 // the heading too
 		}
 	}
 	last := len(m.tabLines(now)) - m.bodyHeight()
@@ -442,8 +456,8 @@ func (m model) footerLine() string {
 		keys = "↑↓ category · PgUp/PgDn scroll · r refresh · q quit"
 	case m.tab == tabTable:
 		keys = "↑↓ select · enter team stats · r refresh · q quit"
-	case m.tab == tabScores:
-		keys = "↑↓ select · enter compare · r refresh · q quit"
+	case m.tab == tabScores || m.tab == tabFixtures:
+		keys = "↑↓ select · enter match details · r refresh · q quit"
 	}
 	if m.tab == tabNews {
 		keys = "↑↓ select · enter open · t team only · r refresh · q quit"
@@ -477,16 +491,7 @@ func (m model) tabLines(now time.Time) []string {
 	case tabTable:
 		lines = section(d.League, tableLines(d.Standings, w, m.tableIndex))
 	case tabFixtures:
-		upcoming := section("Upcoming", fixtureLines(d.Fixtures, w))
-		results := section("Results", resultLines(d.Results, w))
-		if w >= 140 {
-			half := (w - 3) / 2
-			lines = columns(
-				section("Upcoming", fixtureLines(d.Fixtures, half)),
-				section("Results", resultLines(d.Results, half)), half)
-		} else {
-			lines = joinSections(upcoming, results)
-		}
+		lines, _ = fixturesTabLines(d, w, m.fixtureIndex)
 	case tabScores:
 		lines, _, _ = leagueLines(d.LeagueMatches, w, now, m.scoresIndex)
 	case tabTeamStats:
@@ -502,6 +507,9 @@ func (m model) tabLines(now time.Time) []string {
 func (m model) detailLines() []string {
 	if m.detail.teamID != "" {
 		return teamPageLines(m.doc, m.detail.teamID, m.width, m.playerSort)
+	}
+	if r, ok := reportFor(m.doc, *m.detail.match); ok {
+		return reportLines(*m.detail.match, r, m.width)
 	}
 	return compareLines(m.doc, *m.detail.match, m.width)
 }

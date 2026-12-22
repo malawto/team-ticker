@@ -31,7 +31,10 @@ from poller import (
     league_scores,
     make_session,
     match_events,
+    finished_matches,
+    match_report,
     match_stats,
+    report_stats,
     merge_news,
     news_from_espn,
     news_from_rss,
@@ -1123,6 +1126,100 @@ class MatchStatsTests(unittest.TestCase):
             self.assertEqual(live["live"]["stats"][1]["label"], "Shots")
             self.assertIn("eng.fa/summary", fetch.call_args.args[1])
             self.assertEqual(fetch.call_args.kwargs["params"], {"event": "401"})
+
+
+def _key_event(slug, team=None, *names, clock="10'", scoring=False, shootout=False):
+    return {
+        "type": {"type": slug}, "clock": {"displayValue": clock},
+        "scoringPlay": scoring, "shootout": shootout,
+        **({"team": {"id": team}} if team else {}),
+        "participants": [{"athlete": {"displayName": name}} for name in names],
+    }
+
+
+def _summary(events=(), home_stats=None, away_stats=None, **competitor):
+    def side(home_away, team, stats):
+        return {"team": team, "statistics": [
+            {"name": k, "displayValue": str(v)} for k, v in (stats or {}).items()]}
+    return {
+        "header": {"league": {"name": "FA Cup"}, "competitions": [{
+            "status": {"type": {"shortDetail": "FT"}},
+            "competitors": [
+                {"homeAway": "home", "team": {**EVERTON, "abbreviation": "EVE"}, **competitor},
+                {"homeAway": "away", "team": {**LIVERPOOL, "abbreviation": "LIV"}, **competitor},
+            ]}]},
+        "boxscore": {"teams": [side("home", EVERTON, home_stats), side("away", LIVERPOOL, away_stats)]},
+        "keyEvents": list(events),
+        "gameInfo": {"venue": {"fullName": "Goodison"}, "attendance": 100,
+                     "officials": [{"displayName": "Ref", "position": {"name": "Referee"}}]},
+    }
+
+
+class MatchReportTests(unittest.TestCase):
+    def test_log_has_running_score_and_skips_noise(self):
+        report = match_report(_summary([
+            _key_event("kickoff"),
+            _key_event("goal---header", "368", "Scorer", "Assister", scoring=True),
+            _key_event("start-delay", "368"),
+            _key_event("halftime"),
+            _key_event("own-goal", "364", "Unlucky", scoring=True),
+            _key_event("penalty---saved", "368", "Misser"),
+            _key_event("substitution", "364", "On", "Off"),
+            _key_event("penalty---scored", "364", "Taker", scoring=True),
+            _key_event("penalty---scored", "364", "Shootout", scoring=True, shootout=True),
+        ]))
+        self.assertEqual(
+            [(e["kind"], e["side"], e["home_score"], e["away_score"]) for e in report["events"]],
+            [("goal", "home", 1, 0), ("half_time", "", 1, 0), ("own_goal", "away", 1, 1),
+             ("penalty_saved", "home", 1, 1), ("substitution", "away", 1, 1), ("penalty", "away", 1, 2)],
+        )
+        self.assertEqual(report["events"][0]["other_player"], "Assister")
+        self.assertEqual(report["events"][2]["other_player"], "")
+        self.assertEqual((report["home_abbreviation"], report["competition"]), ("EVE", "FA Cup"))
+        self.assertEqual((report["venue"], report["attendance"], report["referee"]), ("Goodison", 100, "Ref"))
+        self.assertIsNone(report["shootout"])
+
+    def test_shootout_score(self):
+        report = match_report(_summary([_key_event("halftime")], shootoutScore=6.0))
+        self.assertEqual(report["shootout"], {"home": 6, "away": 6})
+
+    def test_stats_without_events_and_neither(self):
+        shots = {"totalShots": 5}
+        self.assertEqual(match_report(_summary((), shots, shots))["events"], [])
+        self.assertIsNone(match_report(_summary()))
+        self.assertIsNone(match_report(None))
+        self.assertIsNone(match_report({"header": {}}))
+
+    def test_stat_rows(self):
+        rows = report_stats(
+            {"totalShots": 5, "foulsCommitted": 9, "saves": 3, "accuratePasses": 80, "totalPasses": 100,
+             "penaltyKickGoals": 0, "penaltyKickShots": 0, "wonCorners": 4, "offsides": 1},
+            {"totalShots": 5, "foulsCommitted": 4, "saves": 1, "accuratePasses": 90, "totalPasses": 200,
+             "penaltyKickGoals": 0, "penaltyKickShots": 0, "wonCorners": 6},
+        )
+        self.assertEqual([tuple(r.values()) for r in rows], [
+            ("Shots", "5", "5", ""),
+            ("Corners", "4", "6", "away"),
+            ("Passes completed", "80/100 (80%)", "90/200 (45%)", "home"),
+            ("Saves", "3", "1", ""),
+            ("Fouls committed", "9", "4", "away"),
+        ])
+
+    def test_finished_matches_covers_league_scores_and_results(self):
+        def event(event_id, *args, **kwargs):
+            return {**_event(*args, **kwargs), "id": event_id}
+        extras = {
+            "league_months": [{"events": [
+                event("1", "2026-12-19T15:00Z", ARSENAL, EVERTON, "post", (2, 1)),
+                event("2", "2026-12-26T15:00Z", ARSENAL, LIVERPOOL, "pre", (0, 0)),
+                event("3", "2026-11-19T15:00Z", ARSENAL, EVERTON, "post", (2, 1)),
+            ]}],
+            "results": {"events": [
+                event("4", "2026-11-12T15:00Z", LIVERPOOL, EVERTON, "post", (0, 0), schedule_scores=True),
+                event("../5", "2026-11-13T15:00Z", LIVERPOOL, EVERTON, "post", (0, 0), schedule_scores=True),
+            ]},
+        }
+        self.assertEqual(set(finished_matches(extras, "364", NOW)), {"1", "4"})
 
 
 if __name__ == "__main__":

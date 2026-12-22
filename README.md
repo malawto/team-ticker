@@ -145,6 +145,10 @@ knowledge:
   machine and the deploy host have different `mike` UID/GID
   (`1000:1000` vs `1000:100`). A UID baked in at build time would only be
   correct on one of them by coincidence.
+- **Match reports** come from `.../soccer/all/summary?event=<id>`, which finds
+  a match in any competition. Each is about 400 KB, so the poller keeps only a
+  condensed report (about 4 KB), refetched every 3 hours once the match is
+  well over. Many matches list no referee or attendance.
 - **nginx serves `ticker.json` directly as a static file** (`root
   .../data;` + `try_files $uri =404;`), not reverse-proxied — the container
   has no HTTP server of its own, it just writes a file. Two server blocks
@@ -237,7 +241,10 @@ figure or percentage that's comparable between teams, and `better` says
 whether `"high"` or `"low"` is better (`null` when neither). `teams` has
 every league club's season stats and squad by ESPN team id (only the
 configured team's squad has minutes); `league_averages` averages the
-clubs' season stats. The file is written as compact JSON.
+clubs' season stats. `match_reports` has the game log and statistics of each
+finished match in `league_matches` and `results`, by `event_id`; an event's
+`side` is `home` or `away`, `other_player` is who assisted or went off, and a
+stat's `ahead` is the side with the better figure. The file is written as compact JSON.
 
 `mode` is `"live"` or `"matchday"` instead, with a differently-shaped
 top-level key to match:
@@ -275,8 +282,8 @@ running backend and refreshes itself every minute.
 | 1 Overview | Current or next match, table, fixtures, results, top news |
 | 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones; `enter` opens the selected club's season stats with league ranks and averages, and its squad |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
-| 4 Fixtures | The team's upcoming matches and results in all competitions |
-| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` compares the selected match's two clubs side by side, with the league average |
+| 4 Fixtures | The team's upcoming matches and results in all competitions; `enter` opens the same match pages as Scores (upcoming matches need a league opponent) |
+| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a finished one's game log (goals with running score, cards, substitutions) and match stats, otherwise the two clubs' season stats side by side with the league average |
 | 6 Team Stats | Team season stats with each figure's league rank and the league average (green better, red worse), and the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined) |
 | 7 League Stats | The league's top scorers and assists, and every club ranked by any team stat (goals, fouls, foul differential, ...): `↑`/`↓` pick a category, `PgUp`/`PgDn` scroll the ranking |
 
@@ -285,7 +292,7 @@ During and after a match, Overview also shows both teams' match stats
 
 Keys: `1`–`7` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
 `g`/`G` to scroll, `r` to refresh, `q` to quit. In News, `enter` opens the
-story in your browser and `t` toggles team news only. In Table and Scores,
+story in your browser and `t` toggles team news only. In Table, Fixtures and Scores,
 `↑`/`↓` select a row and `enter` opens its page; `esc` goes back.
 
 ### Installing
