@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -59,6 +60,11 @@ type model struct {
 	newsIndex     int
 	teamNewsOnly  bool
 	playerSort    int // index into playerSorts
+	tableIndex    int // selected row on the table tab
+	scoresIndex   int // selected match on the scores tab
+
+	detail       *detailView // open page over the current tab, if any
+	detailOffset int
 }
 
 // Run starts the interactive UI and blocks until the user quits.
@@ -129,17 +135,50 @@ func (m model) withDoc(doc *ticker.Document) model {
 		selected = news[m.newsIndex]
 	}
 	if m.doc == nil {
-		m.offsets[tabScores] = todayOffset(doc.LeagueMatches, time.Now())
+		now := time.Now()
+		m.offsets[tabScores] = todayOffset(doc.LeagueMatches, now)
+		m.scoresIndex = firstFromToday(doc.LeagueMatches, now)
+		m.tableIndex = max(0, slices.IndexFunc(doc.Standings, func(r ticker.TableRow) bool { return r.IsTeam }))
+	} else {
+		// Keep the same team and match selected as rows move or the
+		// scores window slides on.
+		if m.tableIndex < len(m.doc.Standings) {
+			id := m.doc.Standings[m.tableIndex].TeamID
+			if i := slices.IndexFunc(doc.Standings, func(r ticker.TableRow) bool { return r.TeamID == id }); id != "" && i >= 0 {
+				m.tableIndex = i
+			}
+		}
+		if m.scoresIndex < len(m.doc.LeagueMatches) {
+			old := m.doc.LeagueMatches[m.scoresIndex]
+			if i := slices.IndexFunc(doc.LeagueMatches, func(x ticker.LeagueMatch) bool {
+				return x.Home == old.Home && x.Away == old.Away && x.KickoffUTC == old.KickoffUTC
+			}); i >= 0 {
+				m.scoresIndex = i
+			}
+		}
 	}
 	m.doc = doc
 	m.selectStory(selected)
 	return m
 }
 
+// firstFromToday is the index of the first match today or later, or the
+// last match when they're all in the past.
+func firstFromToday(matches []ticker.LeagueMatch, now time.Time) int {
+	year, month, day := now.Local().Date()
+	midnight := time.Date(year, month, day, 0, 0, 0, 0, time.Local)
+	for i, match := range matches {
+		if t, ok := parseUTC(match.KickoffUTC); ok && !t.Before(midnight) {
+			return i
+		}
+	}
+	return max(0, len(matches)-1)
+}
+
 // todayOffset is the scroll position in the scores tab that puts today's box
 // at the top, with older scores above it.
 func todayOffset(matches []ticker.LeagueMatch, now time.Time) int {
-	_, line := leagueLines(matches, pageWidth, now)
+	_, line, _ := leagueLines(matches, pageWidth, now, -1)
 	return line
 }
 
@@ -159,11 +198,13 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q", "ctrl+c":
 		return m, tea.Quit
 	case "1", "2", "3", "4", "5", "6":
-		m.tab = int(key[0] - '1')
+		m.tab, m.detail = int(key[0]-'1'), nil
 	case "tab", "right", "l":
-		m.tab = (m.tab + 1) % tabCount
+		m.tab, m.detail = (m.tab+1)%tabCount, nil
 	case "shift+tab", "left", "h":
-		m.tab = (m.tab + tabCount - 1) % tabCount
+		m.tab, m.detail = (m.tab+tabCount-1)%tabCount, nil
+	case "esc", "backspace":
+		m.detail = nil
 	case "down", "j":
 		m.move(1)
 	case "up", "k":
@@ -187,7 +228,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.selectStory(selected)
 		}
 	case "s":
-		if m.tab == tabStats {
+		if m.tab == tabStats || (m.detail != nil && m.detail.teamID != "") {
 			m.playerSort = (m.playerSort + 1) % len(playerSorts)
 		}
 	case "enter", "o":
@@ -195,6 +236,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			url, open := news[m.newsIndex].URL, m.open
 			return m, func() tea.Msg { return openedMsg{open(url)} }
 		}
+		m.openDetail()
 	case "r":
 		if !m.fetching {
 			m.fetching = true
@@ -204,12 +246,47 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m.clamped(), nil
 }
 
+// openDetail opens the selected club's page from the table, or the selected
+// match's comparison from the scores.
+func (m *model) openDetail() {
+	if m.doc == nil || m.detail != nil {
+		return
+	}
+	switch {
+	case m.tab == tabTable && m.tableIndex < len(m.doc.Standings):
+		row := m.doc.Standings[m.tableIndex]
+		if _, ok := m.doc.Teams[row.TeamID]; !ok {
+			m.notice = "no stats for " + row.Team + " yet"
+			return
+		}
+		m.detail = &detailView{teamID: row.TeamID}
+	case m.tab == tabScores && m.scoresIndex < len(m.doc.LeagueMatches):
+		match := m.doc.LeagueMatches[m.scoresIndex]
+		m.detail = &detailView{match: &match}
+	default:
+		return
+	}
+	m.detailOffset = 0
+}
+
 func (m *model) move(delta int) {
-	if m.tab == tabNews {
+	switch {
+	case m.detail != nil:
+		m.detailOffset += delta
+	case m.tab == tabNews:
 		m.newsIndex += delta
-	} else {
+	case m.tab == tabTable:
+		m.tableIndex += delta
+	case m.tab == tabScores:
+		m.scoresIndex += delta
+	default:
 		m.offsets[m.tab] += delta
 	}
+}
+
+// keepVisible scrolls offset just enough for line to be in view.
+func keepVisible(offset, line, height int) int {
+	return max(min(offset, line), line-height+1)
 }
 
 // clamped pulls the selection and scroll offsets back into range after
@@ -227,7 +304,24 @@ func (m model) clamped() model {
 		m.offsets[tabNews] = max(0, min(offset, len(m.news())-rows))
 		return m
 	}
-	last := len(m.tabLines(time.Now())) - m.bodyHeight()
+	if m.detail != nil {
+		last := len(m.detailLines()) - m.bodyHeight()
+		m.detailOffset = max(0, min(m.detailOffset, last))
+		return m
+	}
+	now := time.Now()
+	switch m.tab {
+	case tabTable:
+		m.tableIndex = max(0, min(m.tableIndex, len(m.doc.Standings)-1))
+		// The league heading and the column headings come first.
+		m.offsets[tabTable] = keepVisible(m.offsets[tabTable], m.tableIndex+2, m.bodyHeight())
+	case tabScores:
+		m.scoresIndex = max(0, min(m.scoresIndex, len(m.doc.LeagueMatches)-1))
+		if _, _, at := leagueLines(m.doc.LeagueMatches, m.width, now, -1); m.scoresIndex < len(at) {
+			m.offsets[tabScores] = keepVisible(m.offsets[tabScores], at[m.scoresIndex], m.bodyHeight())
+		}
+	}
+	last := len(m.tabLines(now)) - m.bodyHeight()
 	m.offsets[m.tab] = max(0, min(m.offsets[m.tab], last))
 	return m
 }
@@ -267,7 +361,10 @@ func (m model) View() string {
 	switch {
 	case m.doc != nil:
 		header = banner(m.doc)
-		if m.tab == tabNews {
+		if m.detail != nil {
+			body = m.detailLines()
+			body = body[min(m.detailOffset, len(body)):]
+		} else if m.tab == tabNews {
 			body = m.newsView(time.Now())
 		} else {
 			body = m.tabLines(time.Now())
@@ -303,8 +400,17 @@ func (m model) tabBar() string {
 
 func (m model) footerLine() string {
 	keys := "tab switch · ↑↓ scroll · r refresh · q quit"
-	if m.tab == tabStats {
+	switch {
+	case m.detail != nil && m.detail.teamID != "":
+		keys = "esc back · ↑↓ scroll · s sort squad · q quit"
+	case m.detail != nil:
+		keys = "esc back · ↑↓ scroll · q quit"
+	case m.tab == tabStats:
 		keys = "↑↓ scroll · s sort squad · r refresh · q quit"
+	case m.tab == tabTable:
+		keys = "↑↓ select · enter team stats · r refresh · q quit"
+	case m.tab == tabScores:
+		keys = "↑↓ select · enter compare · r refresh · q quit"
 	}
 	if m.tab == tabNews {
 		keys = "↑↓ select · enter open · t team only · r refresh · q quit"
@@ -335,7 +441,7 @@ func (m model) tabLines(now time.Time) []string {
 	case tabOverview:
 		lines = m.overview(now)
 	case tabTable:
-		lines = section(d.League, tableLines(d.Standings, w))
+		lines = section(d.League, tableLines(d.Standings, w, m.tableIndex))
 	case tabFixtures:
 		upcoming := section("Upcoming", fixtureLines(d.Fixtures, w))
 		results := section("Results", resultLines(d.Results, w))
@@ -348,7 +454,7 @@ func (m model) tabLines(now time.Time) []string {
 			lines = joinSections(upcoming, results)
 		}
 	case tabScores:
-		lines, _ = leagueLines(d.LeagueMatches, w, now)
+		lines, _, _ = leagueLines(d.LeagueMatches, w, now, m.scoresIndex)
 	case tabStats:
 		lines = statsLines(d, w, m.playerSort)
 	}
@@ -356,6 +462,14 @@ func (m model) tabLines(now time.Time) []string {
 		return []string{dimStyle.Render("Nothing here yet — the backend didn't send this section.")}
 	}
 	return lines
+}
+
+// detailLines is the full, unscrolled content of the open detail page.
+func (m model) detailLines() []string {
+	if m.detail.teamID != "" {
+		return teamPageLines(m.doc, m.detail.teamID, m.width, m.playerSort)
+	}
+	return compareLines(m.doc, *m.detail.match, m.width)
 }
 
 func (m model) overview(now time.Time) []string {
@@ -369,11 +483,11 @@ func (m model) overview(now time.Time) []string {
 	}
 	top := fit(hero(d, now), m.width)
 	if m.width < 110 {
-		return joinSections(top, side(m.width), section("Table", tableLines(d.Standings, m.width)))
+		return joinSections(top, side(m.width), section("Table", tableLines(d.Standings, m.width, -1)))
 	}
 	// 50 columns fits the compact table (with form); the rest goes to news.
 	const left = 50
-	return joinSections(top, columns(section("Table", tableLines(d.Standings, left)), side(m.width-left-3), left))
+	return joinSections(top, columns(section("Table", tableLines(d.Standings, left, -1)), side(m.width-left-3), left))
 }
 
 // columns places two blocks side by side, three spaces apart.

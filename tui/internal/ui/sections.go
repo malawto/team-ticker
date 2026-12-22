@@ -236,7 +236,9 @@ func formText(form string) string {
 
 // tableLines renders the standings, dropping the W/D/L/goals columns and then
 // form as width shrinks.
-func tableLines(rows []ticker.TableRow, width int) []string {
+// tableLines is the league table; the row at index selected (-1 for none) is
+// highlighted, and is always on line selected+1.
+func tableLines(rows []ticker.TableRow, width, selected int) []string {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -271,16 +273,22 @@ func tableLines(rows []ticker.TableRow, width int) []string {
 	lines := []string{dimStyle.Render(head)}
 
 	var zones []string
-	for _, r := range rows {
+	for i, r := range rows {
 		line := padLeft(fmt.Sprint(r.Position), 3) + " " + padRight(r.Team, nameWidth) +
 			numbers(fmt.Sprint(r.Played), fmt.Sprint(r.Wins), fmt.Sprint(r.Draws), fmt.Sprint(r.Losses),
 				fmt.Sprint(r.GoalsFor), fmt.Sprint(r.GoalsAgainst),
 				goalDifference(r.GoalDifference), fmt.Sprint(r.Points))
-		if r.IsTeam {
+		switch {
+		case i == selected:
+			if hasForm {
+				line += "  " + padRight(r.Form, 5)
+			}
+			line = selectedStyle.Render(line)
+		case r.IsTeam:
 			line = teamRowStyle.Render(line)
 		}
 		line = zoneMark(r.Zone) + line
-		if hasForm {
+		if hasForm && i != selected {
 			line += "  " + formText(r.Form)
 		}
 		lines = append(lines, line)
@@ -333,15 +341,17 @@ func resultLines(matches []ticker.Match, width int) []string {
 
 // leagueLines groups the league's matches under a heading per local day.
 // Today's matches sit in a box, an empty one when there are none, so the
-// day is easy to find; todayLine is the box's first line.
-func leagueLines(matches []ticker.LeagueMatch, width int, now time.Time) (lines []string, todayLine int) {
+// day is easy to find; todayLine is the box's first line. The match at index
+// selected (-1 for none) is highlighted, and matchLine[i] is where match i is.
+func leagueLines(matches []ticker.LeagueMatch, width int, now time.Time, selected int) (lines []string, todayLine int, matchLine []int) {
 	const statusWidth = 16
 	nameWidth := min(24, max(6, (width-29)/2))
 	inner := max(1, min(width-4, 2*nameWidth+9+statusWidth))
 
 	type day struct {
-		date  time.Time // local midnight
-		lines []string
+		date    time.Time // local midnight
+		lines   []string
+		matches []int // index into matches of each line; -1 for none
 	}
 	midnight := func(t time.Time) time.Time {
 		y, m, d := t.Local().Date()
@@ -350,7 +360,8 @@ func leagueLines(matches []ticker.LeagueMatch, width int, now time.Time) (lines 
 	today := midnight(now)
 
 	var days []day
-	for _, m := range matches {
+	matchLine = make([]int, len(matches))
+	for i, m := range matches {
 		t, ok := parseUTC(m.KickoffUTC)
 		if !ok {
 			continue
@@ -366,18 +377,26 @@ func leagueLines(matches []ticker.LeagueMatch, width int, now time.Time) (lines 
 		home := ansi.Truncate(m.Home, nameWidth, "…")
 		line := padLeft(home, nameWidth) + "  " + padRight(padLeft(middle, 3), 5) + " " +
 			padRight(m.Away, nameWidth)
-		if m.IsTeam {
+		switch {
+		case i == selected:
+			line = selectedStyle.Render(line + " " + padRight(status, statusWidth))
+		case m.IsTeam:
 			line = teamRowStyle.Render(line)
 		}
-		if m.State == "in" {
-			status = errorStyle.Render("● " + status)
-		} else {
-			status = dimStyle.Render(status)
+		if i != selected {
+			if m.State == "in" {
+				status = errorStyle.Render("● " + status)
+			} else {
+				status = dimStyle.Render(status)
+			}
+			line += " " + status
 		}
-		days[len(days)-1].lines = append(days[len(days)-1].lines, line+" "+status)
+		last := &days[len(days)-1]
+		last.lines = append(last.lines, line)
+		last.matches = append(last.matches, i)
 	}
 	if len(days) == 0 {
-		return nil, 0
+		return nil, 0, matchLine
 	}
 
 	at := slices.IndexFunc(days, func(d day) bool { return !d.date.Before(today) })
@@ -385,7 +404,7 @@ func leagueLines(matches []ticker.LeagueMatch, width int, now time.Time) (lines 
 		at = len(days)
 	}
 	if at == len(days) || !days[at].date.Equal(today) {
-		days = slices.Insert(days, at, day{date: today, lines: []string{dimStyle.Render("No league matches today")}})
+		days = slices.Insert(days, at, day{date: today, lines: []string{dimStyle.Render("No league matches today")}, matches: []int{-1}})
 	}
 
 	for i, d := range days {
@@ -395,7 +414,10 @@ func leagueLines(matches []ticker.LeagueMatch, width int, now time.Time) (lines 
 		name := d.date.Format("Monday, January 2")
 		if !d.date.Equal(today) {
 			lines = append(lines, headingStyle.Render(name))
-			for _, line := range d.lines {
+			for j, line := range d.lines {
+				if d.matches[j] >= 0 {
+					matchLine[d.matches[j]] = len(lines)
+				}
 				lines = append(lines, "  "+line)
 			}
 			continue
@@ -405,12 +427,15 @@ func leagueLines(matches []ticker.LeagueMatch, width int, now time.Time) (lines 
 		dashes := strings.Repeat("─", max(1, inner-1-ansi.StringWidth(label)))
 		lines = append(lines, todayBorderStyle.Render("╭─ ")+todayLabelStyle.Render(label)+todayBorderStyle.Render(" "+dashes+"╮"))
 		side := todayBorderStyle.Render("│")
-		for _, line := range d.lines {
+		for j, line := range d.lines {
+			if d.matches[j] >= 0 {
+				matchLine[d.matches[j]] = len(lines)
+			}
 			lines = append(lines, side+" "+padRight(line, inner)+" "+side)
 		}
 		lines = append(lines, todayBorderStyle.Render("╰"+strings.Repeat("─", inner+2)+"╯"))
 	}
-	return fit(lines, width), todayLine
+	return fit(lines, width), todayLine, matchLine
 }
 
 func newsAge(published string, now time.Time) string {
