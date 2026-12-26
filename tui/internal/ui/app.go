@@ -17,6 +17,10 @@ import (
 // refreshEvery matches the backend's fastest poll interval (live mode).
 const refreshEvery = time.Minute
 
+// refreshLive is used while a match is on, so an update shows up at most
+// half a minute after the backend has it.
+const refreshLive = 30 * time.Second
+
 const (
 	tabOverview = iota
 	tabTable
@@ -49,6 +53,15 @@ type (
 type model struct {
 	version string // shown in the footer
 
+	alertsOff  bool
+	saveAlerts func(on bool) error
+	notify     func(alert)
+	muted      []string // event ids of matches without alerts, oldest choice first
+	saveMuted  func(ids []string) error
+	// lastMatch is kept through documents without a match, so one failed
+	// poll in the backend neither hides a goal nor repeats an alert.
+	lastMatch ownMatch
+
 	fetch func() (*ticker.Document, error)
 	open  func(url string) error
 
@@ -74,14 +87,15 @@ type model struct {
 
 // Run starts the interactive UI and blocks until the user quits. version is
 // shown in the bottom right corner.
-func Run(version string, fetch func() (*ticker.Document, error)) error {
-	m := model{version: version, fetch: fetch, open: openInBrowser, fetching: true}
+func Run(version string, fetch func() (*ticker.Document, error), alerts AlertSettings) error {
+	m := model{version: version, alertsOff: !alerts.On, saveAlerts: alerts.SaveOn, muted: alerts.Muted, saveMuted: alerts.SaveMuted,
+		notify: notifyDesktop, fetch: fetch, open: openInBrowser, fetching: true}
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(m.fetchCmd(), tick())
+	return tea.Batch(m.fetchCmd(), m.tick())
 }
 
 func (m model) fetchCmd() tea.Cmd {
@@ -91,8 +105,16 @@ func (m model) fetchCmd() tea.Cmd {
 	}
 }
 
-func tick() tea.Cmd {
-	return tea.Tick(refreshEvery, func(t time.Time) tea.Msg { return tickMsg(t) })
+func (m model) tick() tea.Cmd {
+	return tea.Tick(m.refreshInterval(), func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+func (m model) refreshInterval() time.Duration {
+	if m.doc != nil && (m.doc.Mode == "live" ||
+		slices.ContainsFunc(m.doc.LeagueMatches, func(x ticker.LeagueMatch) bool { return x.State == "in" })) {
+		return refreshLive
+	}
+	return refreshEvery
 }
 
 func openInBrowser(url string) error {
@@ -113,15 +135,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 	case tickMsg:
 		if m.fetching {
-			return m, tick()
+			return m, m.tick()
 		}
 		m.fetching = true
-		return m, tea.Batch(m.fetchCmd(), tick())
+		return m, tea.Batch(m.fetchCmd(), m.tick())
 	case docMsg:
 		m.fetching = false
 		m.err = msg.err
 		if msg.err == nil {
+			var alerts []alert
+			match := ownMatchIn(msg.doc)
+			if m.doc != nil { // on starting up, nothing is news yet
+				alerts = matchAlerts(m.lastMatch, match, msg.doc.Team)
+			}
+			if match.state != "" {
+				m.lastMatch = match
+			}
 			m = m.withDoc(msg.doc)
+			if len(alerts) > 0 && !m.alertsOff && !slices.Contains(m.muted, match.id) {
+				last := alerts[len(alerts)-1]
+				m.notice = last.title + " · " + last.body
+				return m.clamped(), m.notifyCmd(alerts)
+			}
 		}
 	case openedMsg:
 		if msg.err != nil {
@@ -162,6 +197,12 @@ func (m model) withDoc(doc *ticker.Document) model {
 			}); i >= 0 {
 				m.scoresIndex = i
 			}
+		}
+	}
+	if m.detail != nil && m.detail.match != nil {
+		// The open match's score and state move on too.
+		if match, ok := latestMatch(doc, *m.detail.match); ok {
+			m.detail = &detailView{match: &match}
 		}
 	}
 	m.doc = doc
@@ -234,6 +275,10 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.newsIndex = 0
 			m.selectStory(selected)
 		}
+	case "a":
+		return m, m.toggleAlerts()
+	case "m":
+		m.toggleMute()
 	case "s":
 		if m.tab == tabTeamStats || (m.detail != nil && m.detail.teamID != "") {
 			m.playerSort = (m.playerSort + 1) % len(playerSorts)
@@ -273,6 +318,12 @@ func (m *model) openDetail() {
 	case m.tab == tabFixtures:
 		m.openOwnMatch()
 		return
+	case m.tab == tabOverview:
+		match, ok := currentMatch(m.doc)
+		if !ok {
+			return
+		}
+		m.detail = &detailView{match: &match}
 	default:
 		return
 	}
@@ -353,7 +404,7 @@ func (m model) clamped() model {
 		}
 	case tabFixtures:
 		m.fixtureIndex = max(0, min(m.fixtureIndex, len(ownMatches(m.doc))-1))
-		_, at := fixturesTabLines(m.doc, m.width, m.fixtureIndex)
+		_, at := fixturesTabLines(m.doc, m.width, m.fixtureIndex, m.muted)
 		m.offsets[tabFixtures] = keepVisible(m.offsets[tabFixtures], at, m.bodyHeight())
 		if at == 1 {
 			m.offsets[tabFixtures] = 0 // the heading too
@@ -447,12 +498,22 @@ func (m model) tabBar() string {
 }
 
 func (m model) footerLine() string {
-	keys := "tab switch · ↑↓ scroll · r refresh · q quit"
+	alerts := "a alerts off"
+	if m.alertsOff {
+		alerts = "a alerts on"
+	}
+	mute := m.muteHint()
+	keys := "tab switch · ↑↓ scroll · " + alerts + " · " + mute + "r refresh · q quit"
+	if m.doc != nil && m.tab == tabOverview {
+		if _, ok := currentMatch(m.doc); ok {
+			keys = "enter match · " + keys
+		}
+	}
 	switch {
 	case m.detail != nil && m.detail.teamID != "":
 		keys = "esc back · ↑↓ scroll · s sort squad · q quit"
 	case m.detail != nil:
-		keys = "esc back · ↑↓ scroll · q quit"
+		keys = "esc back · ↑↓ scroll · " + mute + "q quit"
 	case m.tab == tabTeamStats:
 		keys = "↑↓ scroll · s sort squad · r refresh · q quit"
 	case m.tab == tabLeagueStats:
@@ -460,7 +521,7 @@ func (m model) footerLine() string {
 	case m.tab == tabTable:
 		keys = "↑↓ select · enter team stats · r refresh · q quit"
 	case m.tab == tabScores || m.tab == tabFixtures:
-		keys = "↑↓ select · enter match details · r refresh · q quit"
+		keys = "↑↓ select · enter match details · " + mute + "r refresh · q quit"
 	}
 	if m.tab == tabNews {
 		keys = "↑↓ select · enter open · t team only · r refresh · q quit"
@@ -504,7 +565,7 @@ func (m model) tabLines(now time.Time) []string {
 	case tabTable:
 		lines = section(d.League, tableLines(d.Standings, w, m.tableIndex))
 	case tabFixtures:
-		lines, _ = fixturesTabLines(d, w, m.fixtureIndex)
+		lines, _ = fixturesTabLines(d, w, m.fixtureIndex, m.muted)
 	case tabScores:
 		lines, _, _ = leagueLines(d.LeagueMatches, w, now, m.scoresIndex)
 	case tabTeamStats:
@@ -531,7 +592,7 @@ func (m model) overview(now time.Time) []string {
 	d := m.doc
 	side := func(w int) []string {
 		return joinSections(
-			section("Coming up", fixtureLines(limit(d.Fixtures, 4), w)),
+			section("Coming up", fixtureLines(limit(d.Fixtures, 4), w, m.muted)),
 			section("Recent results", resultLines(limit(d.Results, 4), w)),
 			section("Latest news", headlineLines(limit(teamFirst(d.News), 10), w, now)),
 		)

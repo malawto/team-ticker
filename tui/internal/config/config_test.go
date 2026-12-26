@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -37,5 +38,44 @@ func TestLoadURL_MissingFile(t *testing.T) {
 	}
 	if url != "" {
 		t.Errorf("LoadURL = %q, want empty for missing config", url)
+	}
+}
+
+func TestAlertsSetting(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	check := func(want bool) {
+		t.Helper()
+		if on, err := LoadAlerts(); err != nil || on != want {
+			t.Errorf("LoadAlerts = %v, %v; want %v", on, err, want)
+		}
+	}
+	check(true) // on by default
+	for _, on := range []bool{false, true, false} {
+		if err := SaveAlerts(on); err != nil {
+			t.Fatal(err)
+		}
+		check(on)
+	}
+	if ids, err := LoadMuted(); err != nil || len(ids) != 0 {
+		t.Errorf("LoadMuted = %q, %v; want none", ids, err)
+	}
+	for _, want := range [][]string{{"50"}, {"50", "60"}, nil} {
+		if err := SaveMuted(want); err != nil {
+			t.Fatal(err)
+		}
+		if ids, err := LoadMuted(); err != nil || !slices.Equal(ids, want) {
+			t.Errorf("LoadMuted = %q, %v; want %q", ids, err, want)
+		}
+	}
+	// Each setting survives the other being saved.
+	if err := SaveURL("http://example.com/a.json"); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := SaveAlerts(true); err != nil {
+		t.Fatal(err)
+	}
+	if url, _ := LoadURL(); url != "http://example.com/a.json" {
+		t.Errorf("URL = %q after saving alerts", url)
 	}
 }
