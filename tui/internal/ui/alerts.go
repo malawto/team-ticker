@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -17,12 +19,24 @@ import (
 type AlertSettings struct {
 	On        bool
 	SaveOn    func(on bool) error
+	Delay     time.Duration // so alerts don't get ahead of a broadcast
+	SaveDelay func(time.Duration) error
 	Muted     []string // event ids of matches without alerts
 	SaveMuted func(ids []string) error
 }
 
 // mutedKept is how many muted matches are remembered; older ones are over.
 const mutedKept = 20
+
+// alertDelays is what `d` steps through.
+var alertDelays = []time.Duration{0, 15 * time.Second, 30 * time.Second, 45 * time.Second, time.Minute,
+	90 * time.Second, 2 * time.Minute, 3 * time.Minute}
+
+// alertsMsg is alerts for one match that are due to be shown.
+type alertsMsg struct {
+	matchID string
+	alerts  []alert
+}
 
 // alert is a notification about the team's own match.
 type alert struct{ title, body string }
@@ -153,6 +167,56 @@ func notifyDesktop(a alert) {
 	_ = exec.Command("notify-send", "--app-name=team-ticker-view", "--", a.title, a.body).Run()
 }
 
+// showAlerts shows alerts in the footer and as notifications, unless they or
+// the match's have been turned off.
+func (m *model) showAlerts(msg alertsMsg) tea.Cmd {
+	if len(msg.alerts) == 0 || m.alertsOff || slices.Contains(m.muted, msg.matchID) {
+		return nil
+	}
+	last := msg.alerts[len(msg.alerts)-1]
+	m.notice = last.title + " · " + last.body
+	return m.notifyCmd(msg.alerts)
+}
+
+// scheduleAlerts shows alerts once the chosen delay has passed. Whether
+// they're turned off is checked then.
+func (m *model) scheduleAlerts(msg alertsMsg) tea.Cmd {
+	if len(msg.alerts) == 0 || m.alertDelay <= 0 {
+		return m.showAlerts(msg)
+	}
+	return tea.Tick(m.alertDelay, func(time.Time) tea.Msg { return msg })
+}
+
+// lineupAlert announces the team's lineup for its next match, given the id
+// of the match whose lineup was last seen. It returns the id to remember.
+func lineupAlert(d *ticker.Document, seen string) (alertsMsg, string) {
+	if len(d.Fixtures) == 0 {
+		return alertsMsg{}, seen
+	}
+	next := d.Fixtures[0]
+	lineups := d.MatchReports[next.EventID].Lineups
+	if next.EventID == "" || next.EventID == seen || lineups == nil {
+		return alertsMsg{}, seen
+	}
+	own := lineups.Home
+	if next.HomeAway == "away" {
+		own = lineups.Away
+	}
+	if len(own.Starters) == 0 {
+		return alertsMsg{}, seen
+	}
+	names := make([]string, len(own.Starters))
+	for i, p := range own.Starters {
+		names[i] = p.Name
+	}
+	body := strings.Join(names, ", ")
+	if own.Formation != "" {
+		body = own.Formation + " · " + body
+	}
+	title := "Lineup: " + d.Team + " " + homeAwayLabel(next.HomeAway) + " " + next.Opponent
+	return alertsMsg{next.EventID, []alert{{title, body}}}, next.EventID
+}
+
 func (m model) notifyCmd(alerts []alert) tea.Cmd {
 	if len(alerts) == 0 || m.notify == nil {
 		return nil
@@ -174,8 +238,11 @@ func (m *model) toggleAlerts() tea.Cmd {
 	if m.alertsOff {
 		m.notice = "match alerts off"
 	} else {
-		m.notice = "match alerts on"
-		cmd = m.notifyCmd([]alert{{"Match alerts on", "Kick-off, goals, red cards and full time"}})
+		m.notice = "match alerts on (d sets a delay)"
+		if m.alertDelay > 0 {
+			m.notice = "match alerts on, " + delayText(m.alertDelay) + " late"
+		}
+		cmd = m.notifyCmd([]alert{{"Match alerts on", "Lineups, kick-off, goals, red cards and full time"}})
 	}
 	if m.saveAlerts != nil {
 		if err := m.saveAlerts(!m.alertsOff); err != nil {
@@ -183,6 +250,32 @@ func (m *model) toggleAlerts() tea.Cmd {
 		}
 	}
 	return cmd
+}
+
+func delayText(d time.Duration) string { return fmt.Sprintf("%ds", int(d.Seconds())) }
+
+// cycleDelay moves on to the next longer delay, or back to none, and saves it.
+func (m *model) cycleDelay() {
+	next := time.Duration(0)
+	for _, d := range alertDelays {
+		if d > m.alertDelay {
+			next = d
+			break
+		}
+	}
+	m.alertDelay = next
+	m.notice = "alerts as soon as they come in"
+	if next > 0 {
+		m.notice = "alerts held back " + delayText(next)
+	}
+	if m.alertsOff {
+		m.notice += ", but they're off"
+	}
+	if m.saveDelay != nil {
+		if err := m.saveDelay(next); err != nil {
+			m.notice += " (not saved: " + err.Error() + ")"
+		}
+	}
 }
 
 // muteTarget is the match that `m` applies to: the open or selected one, or

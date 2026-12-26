@@ -68,7 +68,8 @@ directory (or just the file) over HTTP for the TUI — see
 
 Poll interval adapts to the mode just written: 60s while a match is live,
 5 minutes on matchday, 15 minutes idle. It also polls every 60s while any
-other match in the league is on, and wakes at each kickoff. Everything besides the current
+other match in the league is on, wakes at each kickoff, and polls every 2 minutes
+from 90 minutes before the team's own until both lineups are out. Everything besides the current
 scoreboard (table, fixtures, news) is refetched at most every 10 minutes, and
 if one of those sources fails its last good copy is reused for up to 6 hours.
 
@@ -118,6 +119,11 @@ knowledge:
 - **Other clubs' stats and squads** come from the same season-stats and
   roster endpoints, with team ids from the standings: 40 requests, cached
   for an hour.
+- **Standings leave out matches in progress**, and may take a while to include
+  finished ones. For the live table the poller compares each club's games played
+  with how many of its matches have started, so none is counted twice.
+- **Lineups are in the match summary's `rosters`**, which is there but has no
+  players until they're announced.
 - **Own goals are credited to the team they count for**, while the player
   named belongs to the other side.
 - **A claimed `curl`-vs-`requests` blocking difference did not reproduce.**
@@ -242,11 +248,16 @@ figure or percentage that's comparable between teams, and `better` says
 whether `"high"` or `"low"` is better (`null` when neither). `teams` has
 every league club's season stats and squad by ESPN team id (only the
 configured team's squad has minutes); `league_averages` averages the
-clubs' season stats. `match_reports` has the game log and statistics of each
+clubs' season stats. `live_table` is `standings` with the
+scores of matches in progress added, and `change` (places gained, or lost if
+negative) and `playing` in each row; it's empty when there's nothing to add.
+`match_reports` has the lineups, game log and statistics of each
 started match in `league_matches`, `results`, `live` and `matchday`, by
 `event_id`; an event's
 `side` is `home` or `away`, `other_player` is who assisted or went off, and a
-stat's `ahead` is the side with the better figure. The file is written as compact JSON.
+stat's `ahead` is the side with the better figure. Matches about to start are there
+too once a lineup is out; `lineups` is `null` until then, and has `formation`,
+`starters` and `bench` for `home` and `away`. The file is written as compact JSON.
 
 `mode` is `"live"` or `"matchday"` instead, with a differently-shaped
 top-level key to match:
@@ -282,10 +293,10 @@ running backend and refreshes itself every minute.
 | Tab | Shows |
 |---|---|
 | 1 Overview | Current or next match, table, fixtures, results, top news |
-| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones; `enter` opens the selected club's season stats with league ranks and averages, and its squad |
+| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones. While league matches are on it's the table as it stands: `●` marks the teams playing, `▲`/`▼` places gained and lost. `enter` opens the selected club's season stats with league ranks and averages, and its squad |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions; `enter` opens the same match pages as Scores (upcoming matches need a league opponent) |
-| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a started one's game log, updating while it's on (goals with running score, cards, substitutions) and match stats (the better figure in green), otherwise the two clubs' season stats side by side with the league average |
+| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a started one's game log, updating while it's on (goals with running score, cards, substitutions) and match stats (the better figure in green), with the lineups; otherwise the two clubs' season stats side by side with the league average, and the lineups once they're out, about an hour before kick-off |
 | 6 Team Stats | Team season stats with each figure's league rank and the league average (green better, red worse), and the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined) |
 | 7 League Stats | The league's top scorers and assists, and every club ranked by any team stat (goals, fouls, foul differential, ...): `↑`/`↓` pick a category, `PgUp`/`PgDn` scroll the ranking |
 
@@ -298,12 +309,15 @@ story in your browser and `t` toggles team news only. The version is in the
 bottom right corner when the window has room for it.
 
 While it's open, the TUI rings the terminal bell and sends a desktop
-notification (`notify-send` on Linux) for your team's kick-offs, goals, red
+notification (`notify-send` on Linux) for your team's lineup, kick-offs, goals, red
 cards and full time, in any competition. `a` turns alerts off and on, and the
-choice is remembered; turning them on sends a test one. `m` mutes a single
+choice is remembered; turning them on sends a test one. `d` holds alerts back by 15 seconds to 3 minutes, so they don't
+get ahead of a broadcast; for another delay, set `ALERT_DELAY` (in seconds) in
+`~/.config/team-ticker-view/env`. It doesn't hold back lineups, or the scores on
+screen. `m` mutes a single
 match, or unmutes it: the open or selected one, or from the other tabs the match
 that's on, else the next. That's remembered too, and Fixtures marks it. During a match,
-`enter` on Overview opens its game log. Alerts trail the match by up to about
+`enter` on Overview opens its game log, or its lineups shortly before. Alerts trail the match by up to about
 a minute and a half, on top of ESPN's own delay. In Table, Fixtures and Scores,
 `↑`/`↓` select a row and `enter` opens its page; `esc` goes back.
 

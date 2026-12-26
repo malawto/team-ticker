@@ -12,13 +12,17 @@ type Document struct {
 	Matchday *Matchday `json:"matchday,omitempty"`
 	Idle     *Idle     `json:"idle,omitempty"`
 
-	Team          string        `json:"team"`
-	League        string        `json:"league"`
-	Standings     []TableRow    `json:"standings"`
+	Team      string     `json:"team"`
+	League    string     `json:"league"`
+	Standings []TableRow `json:"standings"`
+	// LiveTable is Standings with the scores of matches in progress added;
+	// empty when there's nothing to add. See Table.
+	LiveTable     []TableRow    `json:"live_table"`
 	Fixtures      []Match       `json:"fixtures"`
 	Results       []Match       `json:"results"`
 	LeagueMatches []LeagueMatch `json:"league_matches"`
-	// Started matches by event id: LeagueMatches, Results and Live.
+	// Started matches by event id: LeagueMatches, Results and Live; and those
+	// about to start whose lineups are out.
 	MatchReports map[string]MatchReport `json:"match_reports"`
 	News         []NewsItem             `json:"news"`
 	SeasonStats  []StatGroup            `json:"season_stats"`
@@ -29,6 +33,15 @@ type Document struct {
 	LeagueAverages []StatGroup         `json:"league_averages"`
 
 	GeneratedAt string `json:"generated_at"`
+}
+
+// Table is the league table as it stands: with matches in progress added, if
+// there are any.
+func (d *Document) Table() []TableRow {
+	if len(d.LiveTable) > 0 {
+		return d.LiveTable
+	}
+	return d.Standings
 }
 
 // Match is one of the team's own fixtures or results. Score is only set for
@@ -72,8 +85,29 @@ type MatchReport struct {
 	Venue            string        `json:"venue"`
 	Attendance       *int          `json:"attendance"`
 	Referee          string        `json:"referee"`
+	Lineups          *Lineups      `json:"lineups"` // nil until announced
 	Events           []ReportEvent `json:"events"`
 	Stats            []ReportStat  `json:"stats"`
+}
+
+type Lineups struct {
+	Home Lineup `json:"home"`
+	Away Lineup `json:"away"`
+}
+
+// Lineup is one side's players for a match. Starters is empty if only the
+// other side's is out.
+type Lineup struct {
+	Formation string         `json:"formation"`
+	Starters  []LineupPlayer `json:"starters"`
+	Bench     []LineupPlayer `json:"bench"`
+}
+
+// LineupPlayer has ESPN's position code, e.g. "CD-L"; "" on the bench.
+type LineupPlayer struct {
+	Name     string `json:"name"`
+	Jersey   string `json:"jersey"`
+	Position string `json:"position"`
 }
 
 type Shootout struct {
@@ -239,6 +273,11 @@ type TableRow struct {
 	Form           string `json:"form"` // oldest to newest, e.g. "WWDLW"
 	TeamID         string `json:"team_id"`
 	IsTeam         bool   `json:"is_team"`
+
+	// Only in LiveTable: places gained (negative: lost), and whether the
+	// team's match is on.
+	Change  int  `json:"change"`
+	Playing bool `json:"playing"`
 }
 
 type Idle struct {

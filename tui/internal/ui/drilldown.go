@@ -81,6 +81,9 @@ func compareLines(d *ticker.Document, match ticker.LeagueMatch, width int) []str
 		when = match.StatusDetail
 	}
 	head := []string{dimStyle.Render(when)}
+	if lineups := lineupLines(d.MatchReports[match.EventID], width); len(lineups) > 0 {
+		head = append(append(head, ""), section("Lineups", lineups)...)
+	}
 	if !okHome || !okAway {
 		return section(title, append(head, "", dimStyle.Render("No season stats for one of these teams yet.")))
 	}

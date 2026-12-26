@@ -56,11 +56,15 @@ type model struct {
 	alertsOff  bool
 	saveAlerts func(on bool) error
 	notify     func(alert)
+	alertDelay time.Duration
+	saveDelay  func(time.Duration) error
 	muted      []string // event ids of matches without alerts, oldest choice first
 	saveMuted  func(ids []string) error
 	// lastMatch is kept through documents without a match, so one failed
 	// poll in the backend neither hides a goal nor repeats an alert.
 	lastMatch ownMatch
+	// lineupSeen is the match whose lineup was last seen announced.
+	lineupSeen string
 
 	fetch func() (*ticker.Document, error)
 	open  func(url string) error
@@ -89,6 +93,7 @@ type model struct {
 // shown in the bottom right corner.
 func Run(version string, fetch func() (*ticker.Document, error), alerts AlertSettings) error {
 	m := model{version: version, alertsOff: !alerts.On, saveAlerts: alerts.SaveOn, muted: alerts.Muted, saveMuted: alerts.SaveMuted,
+		alertDelay: alerts.Delay, saveDelay: alerts.SaveDelay,
 		notify: notifyDesktop, fetch: fetch, open: openInBrowser, fetching: true}
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err
@@ -143,21 +148,26 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.fetching = false
 		m.err = msg.err
 		if msg.err == nil {
-			var alerts []alert
 			match := ownMatchIn(msg.doc)
+			news := alertsMsg{matchID: match.id}
+			lineup, seen := lineupAlert(msg.doc, m.lineupSeen)
+			m.lineupSeen = seen
 			if m.doc != nil { // on starting up, nothing is news yet
-				alerts = matchAlerts(m.lastMatch, match, msg.doc.Team)
+				news.alerts = matchAlerts(m.lastMatch, match, msg.doc.Team)
+			} else {
+				lineup.alerts = nil
 			}
 			if match.state != "" {
 				m.lastMatch = match
 			}
 			m = m.withDoc(msg.doc)
-			if len(alerts) > 0 && !m.alertsOff && !slices.Contains(m.muted, match.id) {
-				last := alerts[len(alerts)-1]
-				m.notice = last.title + " · " + last.body
-				return m.clamped(), m.notifyCmd(alerts)
-			}
+			// A lineup gives nothing away, so it isn't held back.
+			cmd := tea.Batch(m.showAlerts(lineup), m.scheduleAlerts(news))
+			return m.clamped(), cmd
 		}
+	case alertsMsg:
+		cmd := m.showAlerts(msg)
+		return m.clamped(), cmd
 	case openedMsg:
 		if msg.err != nil {
 			m.notice = "couldn't open browser: " + msg.err.Error()
@@ -179,13 +189,13 @@ func (m model) withDoc(doc *ticker.Document) model {
 		now := time.Now()
 		m.offsets[tabScores] = todayOffset(doc.LeagueMatches, now)
 		m.scoresIndex = firstFromToday(doc.LeagueMatches, now)
-		m.tableIndex = max(0, slices.IndexFunc(doc.Standings, func(r ticker.TableRow) bool { return r.IsTeam }))
+		m.tableIndex = max(0, slices.IndexFunc(doc.Table(), func(r ticker.TableRow) bool { return r.IsTeam }))
 	} else {
 		// Keep the same team and match selected as rows move or the
 		// scores window slides on.
-		if m.tableIndex < len(m.doc.Standings) {
-			id := m.doc.Standings[m.tableIndex].TeamID
-			if i := slices.IndexFunc(doc.Standings, func(r ticker.TableRow) bool { return r.TeamID == id }); id != "" && i >= 0 {
+		if old := m.doc.Table(); m.tableIndex < len(old) {
+			id := old[m.tableIndex].TeamID
+			if i := slices.IndexFunc(doc.Table(), func(r ticker.TableRow) bool { return r.TeamID == id }); id != "" && i >= 0 {
 				m.tableIndex = i
 			}
 		}
@@ -277,6 +287,8 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "a":
 		return m, m.toggleAlerts()
+	case "d":
+		m.cycleDelay()
 	case "m":
 		m.toggleMute()
 	case "s":
@@ -305,8 +317,8 @@ func (m *model) openDetail() {
 		return
 	}
 	switch {
-	case m.tab == tabTable && m.tableIndex < len(m.doc.Standings):
-		row := m.doc.Standings[m.tableIndex]
+	case m.tab == tabTable && m.tableIndex < len(m.doc.Table()):
+		row := m.doc.Table()[m.tableIndex]
 		if _, ok := m.doc.Teams[row.TeamID]; !ok {
 			m.notice = "no stats for " + row.Team + " yet"
 			return
@@ -319,7 +331,7 @@ func (m *model) openDetail() {
 		m.openOwnMatch()
 		return
 	case m.tab == tabOverview:
-		match, ok := currentMatch(m.doc)
+		match, ok := overviewMatch(m.doc)
 		if !ok {
 			return
 		}
@@ -394,7 +406,7 @@ func (m model) clamped() model {
 	now := time.Now()
 	switch m.tab {
 	case tabTable:
-		m.tableIndex = max(0, min(m.tableIndex, len(m.doc.Standings)-1))
+		m.tableIndex = max(0, min(m.tableIndex, len(m.doc.Table())-1))
 		// The league heading and the column headings come first.
 		m.offsets[tabTable] = keepVisible(m.offsets[tabTable], m.tableIndex+2, m.bodyHeight())
 	case tabScores:
@@ -503,9 +515,12 @@ func (m model) footerLine() string {
 		alerts = "a alerts on"
 	}
 	mute := m.muteHint()
+	if m.alertDelay > 0 && !m.alertsOff {
+		alerts += " · d delay " + delayText(m.alertDelay)
+	}
 	keys := "tab switch · ↑↓ scroll · " + alerts + " · " + mute + "r refresh · q quit"
 	if m.doc != nil && m.tab == tabOverview {
-		if _, ok := currentMatch(m.doc); ok {
+		if _, ok := overviewMatch(m.doc); ok {
 			keys = "enter match · " + keys
 		}
 	}
@@ -563,7 +578,7 @@ func (m model) tabLines(now time.Time) []string {
 	case tabOverview:
 		lines = m.overview(now)
 	case tabTable:
-		lines = section(d.League, tableLines(d.Standings, w, m.tableIndex))
+		lines = section(tableTitle(d, d.League), tableLines(d.Table(), w, m.tableIndex))
 	case tabFixtures:
 		lines, _ = fixturesTabLines(d, w, m.fixtureIndex, m.muted)
 	case tabScores:
@@ -599,11 +614,11 @@ func (m model) overview(now time.Time) []string {
 	}
 	top := fit(hero(d, now), m.width)
 	if m.width < 110 {
-		return joinSections(top, side(m.width), section("Table", tableLines(d.Standings, m.width, -1)))
+		return joinSections(top, side(m.width), section(tableTitle(d, "Table"), tableLines(d.Table(), m.width, -1)))
 	}
 	// 50 columns fits the compact table (with form); the rest goes to news.
 	const left = 50
-	return joinSections(top, columns(section("Table", tableLines(d.Standings, left, -1)), side(m.width-left-3), left))
+	return joinSections(top, columns(section(tableTitle(d, "Table"), tableLines(d.Table(), left, -1)), side(m.width-left-3), left))
 }
 
 // columns places two blocks side by side, three spaces apart.

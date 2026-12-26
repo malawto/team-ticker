@@ -3,6 +3,7 @@ package config
 import (
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestSaveAndLoadURL(t *testing.T) {
@@ -38,6 +39,27 @@ func TestLoadURL_MissingFile(t *testing.T) {
 	}
 	if url != "" {
 		t.Errorf("LoadURL = %q, want empty for missing config", url)
+	}
+}
+
+func TestAlertDelay(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if delay, err := LoadAlertDelay(); err != nil || delay != 0 {
+		t.Errorf("unset: %v, %v", delay, err)
+	}
+	if err := SaveAlertDelay(45 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if delay, err := LoadAlertDelay(); err != nil || delay != 45*time.Second {
+		t.Errorf("after saving 45s: %v, %v", delay, err)
+	}
+	for _, bad := range []string{"soon", "-5", "99999"} {
+		if err := save("ALERT_DELAY", bad); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadAlertDelay(); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
 	}
 }
 
