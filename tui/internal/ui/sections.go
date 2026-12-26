@@ -306,11 +306,16 @@ func tableLines(rows []ticker.TableRow, width, selected int) []string {
 	return fit(lines, width)
 }
 
-func fixtureLines(matches []ticker.Match, width int) []string {
+// fixtureLines is one line per upcoming match, marking those with muted alerts.
+func fixtureLines(matches []ticker.Match, width int, muted []string) []string {
 	var lines []string
 	for _, m := range matches {
+		note := m.Competition
+		if slices.Contains(muted, m.EventID) {
+			note += " · muted"
+		}
 		lines = append(lines, dimStyle.Render(padRight(localKickoff(m.KickoffUTC), 21))+
-			homeAwayLabel(m.HomeAway)+" "+padRight(m.Opponent, 24)+" "+dimStyle.Render(m.Competition))
+			homeAwayLabel(m.HomeAway)+" "+padRight(m.Opponent, 24)+" "+dimStyle.Render(note))
 	}
 	return fit(lines, width)
 }

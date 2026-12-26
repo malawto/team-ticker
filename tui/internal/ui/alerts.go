@@ -5,11 +5,24 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/mikelawton/team-ticker-view/internal/ticker"
 )
+
+// AlertSettings is the saved choices about match alerts, and how to save
+// changes to them.
+type AlertSettings struct {
+	On        bool
+	SaveOn    func(on bool) error
+	Muted     []string // event ids of matches without alerts
+	SaveMuted func(ids []string) error
+}
+
+// mutedKept is how many muted matches are remembered; older ones are over.
+const mutedKept = 20
 
 // alert is a notification about the team's own match.
 type alert struct{ title, body string }
@@ -170,4 +183,89 @@ func (m *model) toggleAlerts() tea.Cmd {
 		}
 	}
 	return cmd
+}
+
+// muteTarget is the match that `m` applies to: the open or selected one, or
+// elsewhere the team's match that's on, else its next.
+func (m model) muteTarget() (ticker.LeagueMatch, bool) {
+	if m.doc == nil {
+		return ticker.LeagueMatch{}, false
+	}
+	switch {
+	case m.detail != nil:
+		if m.detail.match == nil {
+			return ticker.LeagueMatch{}, false
+		}
+		return *m.detail.match, true
+	case m.tab == tabFixtures:
+		if own := ownMatches(m.doc); m.fixtureIndex < len(own) {
+			return asLeagueMatch(m.doc, own[m.fixtureIndex]), true
+		}
+	case m.tab == tabScores:
+		if m.scoresIndex < len(m.doc.LeagueMatches) {
+			return m.doc.LeagueMatches[m.scoresIndex], true
+		}
+	case m.doc.Mode == "live" && m.doc.Live != nil:
+		l := m.doc.Live
+		return asLeagueMatch(m.doc, ticker.Match{EventID: l.EventID, Opponent: l.Opponent, HomeAway: l.HomeAway}), true
+	case len(m.doc.Fixtures) > 0:
+		return asLeagueMatch(m.doc, m.doc.Fixtures[0]), true
+	}
+	return ticker.LeagueMatch{}, false
+}
+
+// canMute is whether there are alerts to come for a match.
+func canMute(match ticker.LeagueMatch) bool {
+	return match.IsTeam && match.State != "post" && match.EventID != ""
+}
+
+// muteHint is the footer's entry for `m`, or "" where it does nothing.
+func (m model) muteHint() string {
+	match, ok := m.muteTarget()
+	switch {
+	case !ok || !canMute(match):
+		return ""
+	case slices.Contains(m.muted, match.EventID):
+		return "m unmute match · "
+	}
+	return "m mute match · "
+}
+
+// toggleMute turns alerts for one match off or back on and saves the choice.
+func (m *model) toggleMute() {
+	match, ok := m.muteTarget()
+	switch {
+	case !ok:
+		m.notice = "no match to mute"
+		return
+	case !match.IsTeam:
+		m.notice = "only " + m.doc.Team + " matches have alerts"
+		return
+	case match.State == "post":
+		m.notice = "this match is over"
+		return
+	case match.EventID == "":
+		m.notice = "can't mute this match yet"
+		return
+	}
+
+	name := match.Home + " v " + match.Away
+	// A new slice each time: models are copied, and would share this one.
+	muted := slices.DeleteFunc(slices.Clone(m.muted), func(id string) bool { return id == match.EventID })
+	if len(muted) < len(m.muted) {
+		m.notice = "alerts on for " + name
+		if m.alertsOff {
+			m.notice = "unmuted " + name + ", but all alerts are off"
+		}
+	} else {
+		muted = append(muted, match.EventID)
+		muted = muted[max(0, len(muted)-mutedKept):]
+		m.notice = "alerts off for " + name
+	}
+	m.muted = muted
+	if m.saveMuted != nil {
+		if err := m.saveMuted(muted); err != nil {
+			m.notice += " (not saved: " + err.Error() + ")"
+		}
+	}
 }

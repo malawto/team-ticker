@@ -34,6 +34,7 @@ from poller import (
     fetch_extras,
     next_interval,
     reported_matches,
+    run_once,
     scoreboard_days_under_way,
     match_report,
     match_stats,
@@ -1298,6 +1299,37 @@ class LiveLeagueMatchTests(unittest.TestCase):
             self.assertEqual(cycle(3)[:2], ("in", 1))  # a failure keeps the last score
             day["response"] = self._month("post", (2, 0))
             self.assertEqual(cycle(4), ("post", 2, 4))  # not the last live copy
+
+    def test_own_match_agrees_with_the_mode(self):
+        # Full time can land between reading the league's scores and reading
+        # the team's match.
+        def scoreboard(state, *others):
+            own = {**_event("2026-12-26T15:00Z", EVERTON, LIVERPOOL, state, (1, 1)), "id": "77"}
+            other = {**_event("2026-12-26T15:00Z", ARSENAL, MAN_CITY, *others), "id": "78"}
+            return {"events": [own, other]}
+
+        def run(slug):
+            url = "http://x/eng.1/scoreboard"
+            config = mock.Mock(team_id="364", league="eng.1", scoreboard_url=url,
+                               local_tz=timezone.utc, ticker_json_path="unused")
+            extras = {"fixtures": None, "results": None, "standings": None, "bbc_news": None,
+                      "match_reports": {}, "league_months": [scoreboard("in", "in", (2, 0))]}
+            now = self.KICKOFF + timedelta(minutes=115)
+            with mock.patch("poller.fetch_extras", return_value=extras), \
+                    mock.patch("poller.current_competition_slug", return_value=slug), \
+                    mock.patch("poller.fetch_scoreboard", return_value=scoreboard("post", "in", (1, 0))), \
+                    mock.patch("poller.fetch_json", return_value=None), \
+                    mock.patch("poller.write_ticker_json"), \
+                    mock.patch("poller.datetime", wraps=datetime) as clock:
+                clock.now.return_value = now
+                document = run_once(mock.Mock(), config)
+            return document["mode"], {
+                match["event_id"]: (match["state"], match["home_score"])
+                for match in document["league_matches"]}
+
+        self.assertEqual(run("eng.1"), ("matchday", {"77": ("post", 1), "78": ("in", 2)}))
+        # A cup scoreboard has no place among the league's scores.
+        self.assertEqual(run("eng.fa")[1]["77"], ("in", 1))
 
     def test_next_interval(self):
         def interval(minutes, state="pre", mode="idle", fixtures=()):

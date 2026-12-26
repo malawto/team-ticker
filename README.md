@@ -300,7 +300,9 @@ bottom right corner when the window has room for it.
 While it's open, the TUI rings the terminal bell and sends a desktop
 notification (`notify-send` on Linux) for your team's kick-offs, goals, red
 cards and full time, in any competition. `a` turns alerts off and on, and the
-choice is remembered; turning them on sends a test one. During a match,
+choice is remembered; turning them on sends a test one. `m` mutes a single
+match, or unmutes it: the open or selected one, or from the other tabs the match
+that's on, else the next. That's remembered too, and Fixtures marks it. During a match,
 `enter` on Overview opens its game log. Alerts trail the match by up to about
 a minute and a half, on top of ESPN's own delay. In Table, Fixtures and Scores,
 `↑`/`↓` select a row and `enter` opens its page; `esc` goes back.

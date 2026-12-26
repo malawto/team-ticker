@@ -15,7 +15,7 @@ import (
 
 // Path is where settings are read from and written to:
 // ~/.config/team-ticker-view/env, one KEY=value per line:
-// TICKER_URL, and ALERTS (on or off).
+// TICKER_URL, ALERTS (on or off), and MUTED_MATCHES (event ids).
 func Path() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -44,6 +44,15 @@ func SaveAlerts(on bool) error {
 	}
 	return save("ALERTS", "off")
 }
+
+// LoadMuted is the event ids of the matches whose alerts are off.
+func LoadMuted() ([]string, error) {
+	value, err := load("MUTED_MATCHES")
+	return strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' }), err
+}
+
+// SaveMuted remembers the matches whose alerts are off.
+func SaveMuted(ids []string) error { return save("MUTED_MATCHES", strings.Join(ids, ",")) }
 
 // readLines is the settings file's non-empty lines; none if it doesn't exist.
 func readLines(path string) ([]string, error) {

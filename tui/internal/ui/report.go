@@ -164,7 +164,7 @@ func ownMatches(d *ticker.Document) []ticker.Match {
 
 // fixturesTabLines lays out the fixtures tab with the match at index selected
 // highlighted; at is the line it's on.
-func fixturesTabLines(d *ticker.Document, width, selected int) (lines []string, at int) {
+func fixturesTabLines(d *ticker.Document, width, selected int, muted []string) (lines []string, at int) {
 	block := func(title string, rows []string, selected int) []string {
 		if selected >= 0 && selected < len(rows) {
 			rows[selected] = selectedStyle.Render(ansi.Strip(rows[selected]))
@@ -180,10 +180,10 @@ func fixturesTabLines(d *ticker.Document, width, selected int) (lines []string, 
 			at = inResults + 1
 		}
 		return columns(
-			block("Upcoming", fixtureLines(d.Fixtures, half), selected),
+			block("Upcoming", fixtureLines(d.Fixtures, half, muted), selected),
 			block("Results", resultLines(results, half), inResults), half), at
 	}
-	upcoming := block("Upcoming", fixtureLines(d.Fixtures, width), selected)
+	upcoming := block("Upcoming", fixtureLines(d.Fixtures, width, muted), selected)
 	if inResults >= 0 {
 		at = inResults + 1
 		if len(upcoming) > 0 {

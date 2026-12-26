@@ -1,6 +1,7 @@
 package config
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -54,6 +55,17 @@ func TestAlertsSetting(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(on)
+	}
+	if ids, err := LoadMuted(); err != nil || len(ids) != 0 {
+		t.Errorf("LoadMuted = %q, %v; want none", ids, err)
+	}
+	for _, want := range [][]string{{"50"}, {"50", "60"}, nil} {
+		if err := SaveMuted(want); err != nil {
+			t.Fatal(err)
+		}
+		if ids, err := LoadMuted(); err != nil || !slices.Equal(ids, want) {
+			t.Errorf("LoadMuted = %q, %v; want %q", ids, err, want)
+		}
 	}
 	// Each setting survives the other being saved.
 	if err := SaveURL("http://example.com/a.json"); err != nil {

@@ -104,6 +104,88 @@ func TestApp_ToggleAlerts(t *testing.T) {
 	}
 }
 
+func TestApp_MuteMatch(t *testing.T) {
+	var sent []alert
+	var saved []string
+	m := send(model{}, tea.WindowSizeMsg{Width: 160, Height: 40}, docMsg{doc: liveDoc(0, 0)})
+	m.notify = func(a alert) { sent = append(sent, a) }
+	m.saveMuted = func(ids []string) error { saved = ids; return nil }
+	update := func(doc *ticker.Document) {
+		t.Helper()
+		sent = nil
+		next, cmd := m.Update(docMsg{doc: doc})
+		if m = next.(model); cmd != nil {
+			cmd()
+		}
+	}
+
+	// From Overview it's the match that's on.
+	m = send(m, key("m"))
+	if !slices.Equal(saved, []string{"50"}) || m.notice != "alerts off for Hull City v Liverpool" {
+		t.Errorf("muting: saved %q, notice %q", saved, m.notice)
+	}
+	if update(liveDoc(1, 0)); len(sent) != 0 || strings.Contains(m.notice, "GOAL") {
+		t.Errorf("alerted for a muted match: %v, notice %q", sent, m.notice)
+	}
+	// Unmuting resumes with what's new, not what was missed.
+	m = send(m, key("enter"))
+	if !strings.Contains(ansi.Strip(m.View()), "m unmute match") {
+		t.Errorf("match page doesn't offer to unmute:\n%s", ansi.Strip(m.View()))
+	}
+	m = send(m, key("m"))
+	if update(liveDoc(1, 0)); len(saved) != 0 || len(sent) != 0 {
+		t.Errorf("unmuting: saved %q, sent %v", saved, sent)
+	}
+	if update(liveDoc(2, 0)); len(sent) != 1 {
+		t.Errorf("no alert after unmuting: %v", sent)
+	}
+
+	// Muting one match leaves the others alone.
+	m = send(m, key("esc"), key("m"))
+	next := liveDoc(0, 0)
+	next.Live.EventID = "51"
+	if update(next); len(sent) != 1 || sent[0].title != "Kick-off" {
+		t.Errorf("next match after a muted one: %v", sent)
+	}
+
+	m.saveMuted = func([]string) error { return errors.New("disk full") }
+	if m = send(m, key("m")); !strings.Contains(m.notice, "disk full") {
+		t.Errorf("notice %q hides the failed save", m.notice)
+	}
+}
+
+func TestApp_MuteSelectedMatch(t *testing.T) {
+	doc := testDoc()
+	doc.Fixtures[0].EventID = "70"
+	later := doc.Fixtures[0]
+	later.EventID, later.Opponent, later.HomeAway = "71", "Everton", "home"
+	doc.Fixtures = append(doc.Fixtures, later)
+	m := send(model{}, tea.WindowSizeMsg{Width: 160, Height: 40}, docMsg{doc: doc})
+
+	// With no match on, Overview mutes the next.
+	if got := send(m, key("m")).muted; !slices.Equal(got, []string{"70"}) {
+		t.Errorf("muted %q from Overview, want the next fixture", got)
+	}
+	m = send(m, key("4"), key("j"), key("m"))
+	view := ansi.Strip(m.View())
+	if !slices.Equal(m.muted, []string{"71"}) || strings.Count(view, "· muted") != 1 || !strings.Contains(view, "m unmute match") {
+		t.Errorf("muted %q from Fixtures:\n%s", m.muted, view)
+	}
+	// Finished matches and other clubs' have no alerts.
+	for _, keys := range [][]string{{"4", "G"}, {"5", "g"}} {
+		n := send(m, key(keys[0]), key(keys[1]))
+		if hint := n.muteHint(); hint != "" {
+			t.Errorf("%v: offers %q", keys, hint)
+		}
+		if n = send(n, key("m")); !slices.Equal(n.muted, []string{"71"}) || n.notice == "" {
+			t.Errorf("%v: muted %q, notice %q", keys, n.muted, n.notice)
+		}
+	}
+	if send(m, key("a"), key("m")).notice != "unmuted Liverpool v Everton, but all alerts are off" {
+		t.Error("unmuting with all alerts off doesn't say so")
+	}
+}
+
 func TestApp_LiveMatchLog(t *testing.T) {
 	m := send(model{}, tea.WindowSizeMsg{Width: 120, Height: 40}, docMsg{doc: liveDoc(1, 0)}, key("enter"))
 	view := ansi.Strip(m.View())

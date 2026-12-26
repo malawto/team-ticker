@@ -874,6 +874,17 @@ def league_matches(months: list[Optional[dict]], team_id: str) -> list[dict]:
     return sorted(matches.values(), key=lambda match: _parse_utc(match["kickoff_utc"]))
 
 
+def team_events(scoreboard_data: Optional[dict], team_id: str) -> dict:
+    """A scoreboard response cut down to the team's own matches."""
+    return {
+        "events": [
+            event
+            for event in (scoreboard_data or {}).get("events") or []
+            if find_team_competition({"events": [event]}, team_id)
+        ]
+    }
+
+
 def form_by_team_id(matches: list[dict], length: int = FORM_LENGTH) -> dict[str, str]:
     """Last `length` league results per team id, oldest to newest ("WWDLW")."""
     form: dict[str, str] = {}
@@ -1873,6 +1884,11 @@ def run_once(
         scoreboard_url = SCOREBOARD_URL_TEMPLATE.format(league=slug)
 
     scoreboard_data = fetch_scoreboard(session, scoreboard_url)
+    if scoreboard_url == config.scoreboard_url:
+        # The league's scores were read moments earlier. Listed last, this
+        # reading overrides them for the team's match, so the document can't
+        # say both "FT" and "90'+6'".
+        extras["league_months"].append(team_events(scoreboard_data, config.team_id))
     mode_result = determine_mode(
         scoreboard_data,
         fixtures_data=extras["fixtures"],

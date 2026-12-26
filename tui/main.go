@@ -18,7 +18,7 @@ import (
 	"github.com/mikelawton/team-ticker-view/internal/ui"
 )
 
-const version = "0.9.0"
+const version = "0.10.0"
 
 func main() {
 	var (
@@ -59,7 +59,13 @@ func main() {
 			fmt.Fprintln(os.Stderr, "team-ticker-view:", err)
 			os.Exit(1)
 		}
-		if err := ui.Run(version, fetch, alerts, config.SaveAlerts); err != nil {
+		muted, err := config.LoadMuted()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "team-ticker-view:", err)
+			os.Exit(1)
+		}
+		settings := ui.AlertSettings{On: alerts, SaveOn: config.SaveAlerts, Muted: muted, SaveMuted: config.SaveMuted}
+		if err := ui.Run(version, fetch, settings); err != nil {
 			fmt.Fprintln(os.Stderr, "team-ticker-view:", err)
 			os.Exit(1)
 		}
