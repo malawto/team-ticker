@@ -13,58 +13,155 @@ import (
 	"github.com/mikelawton/team-ticker-view/internal/ticker"
 )
 
-func TestApp_AlertDelay(t *testing.T) {
+// asOf is doc as the backend wrote it that long ago.
+func asOf(doc *ticker.Document, ago time.Duration) *ticker.Document {
+	doc.GeneratedAt = time.Now().Add(-ago).UTC().Format(time.RFC3339Nano)
+	return doc
+}
+
+func TestApp_DelayHoldsBackScreenAndAlerts(t *testing.T) {
 	var sent []alert
-	var saved time.Duration
-	m := send(model{}, tea.WindowSizeMsg{Width: 160, Height: 40}, docMsg{doc: liveDoc(0, 0)})
-	m.notify = func(a alert) { sent = append(sent, a) }
-	m.saveDelay = func(d time.Duration) error { saved = d; return nil }
-
-	m = send(m, key("d"))
-	if saved != 15*time.Second || m.alertDelay != saved || m.notice != "alerts held back 15s" {
-		t.Errorf("first d: delay %v, saved %v, notice %q", m.alertDelay, saved, m.notice)
+	m := send(model{delay: 37 * time.Second, notify: func(a alert) { sent = append(sent, a) }},
+		tea.WindowSizeMsg{Width: 160, Height: 40}, docMsg{doc: asOf(liveDoc(0, 0), time.Minute)})
+	if m.doc == nil {
+		t.Fatal("data older than the delay was held back")
 	}
-	if view := ansi.Strip(m.View()); !strings.Contains(view, "d delay 15s") {
-		t.Errorf("footer doesn't show the delay:\n%s", view)
-	}
-
-	// A goal is neither shown nor sent until the delay is up.
-	m.alertDelay = time.Millisecond
-	goal := func(m model, us int) (model, tea.Msg) {
+	update := func(msg tea.Msg) {
 		t.Helper()
-		m.notice = ""
-		next, cmd := m.Update(docMsg{doc: liveDoc(us, 0)})
-		if cmd == nil || len(sent) != 0 || next.(model).notice != "" {
-			t.Fatalf("goal not held back: sent %v, notice %q", sent, next.(model).notice)
+		next, cmd := m.Update(msg)
+		m = next.(model)
+		if len(m.held) == 0 && cmd != nil { // else it's a timer
+			cmd()
 		}
-		return next.(model), cmd()
 	}
-	m, due := goal(m, 1)
-	next, cmd := m.Update(due)
-	if cmd == nil || !strings.Contains(next.(model).notice, "GOAL!") {
-		t.Fatalf("nothing shown once due: %q", next.(model).notice)
+	goal := asOf(liveDoc(1, 0), 20*time.Second)
+	update(docMsg{doc: goal})
+	update(docMsg{doc: goal}) // fetched again
+	update(releaseMsg{})      // early
+	if *m.doc.Live.Score.Team != 0 || len(sent) != 0 || m.notice != "" || len(m.held) != 1 {
+		t.Fatalf("goal got ahead of the delay: sent %v, notice %q, %d held", sent, m.notice, len(m.held))
 	}
-	if cmd(); len(sent) != 1 {
-		t.Errorf("sent %v once due", sent)
+	// The 20 seconds it took to arrive count towards the delay.
+	m.delay = 21 * time.Second
+	if update(releaseMsg{}); len(sent) != 0 {
+		t.Fatal("released a second early")
+	}
+	m.delay = 20 * time.Second
+	if update(releaseMsg{}); *m.doc.Live.Score.Team != 1 || len(sent) != 1 || !strings.Contains(m.notice, "GOAL!") {
+		t.Fatalf("goal not shown once due: sent %v, notice %q", sent, m.notice)
 	}
 
-	// Muting the match meanwhile drops it.
-	sent = nil
-	m, due = goal(next.(model), 2)
-	if _, cmd := send(m, key("m")).Update(due); cmd != nil {
-		t.Error("held-back alert got past muting")
+	// Shortening the delay shows everything now due, in order.
+	sent, m.delay = nil, time.Hour
+	update(docMsg{doc: asOf(liveDoc(2, 0), 9*time.Second)})
+	update(docMsg{doc: asOf(liveDoc(2, 1), 5*time.Second)})
+	if len(m.held) != 2 || len(sent) != 0 {
+		t.Fatalf("%d held, sent %v", len(m.held), sent)
+	}
+	m = send(m, key("d"), key("0"), key("enter"))
+	if len(m.held) != 0 || *m.doc.Live.Score.Team != 2 || *m.doc.Live.Score.Opponent != 1 {
+		t.Errorf("after removing the delay: %d held, score %d-%d", len(m.held), *m.doc.Live.Score.Team, *m.doc.Live.Score.Opponent)
+	}
+}
+
+func TestApp_DelayOnStartingUp(t *testing.T) {
+	start := func(doc *ticker.Document) model {
+		return send(model{delay: 37 * time.Second}, tea.WindowSizeMsg{Width: 120, Height: 30}, docMsg{doc: asOf(doc, 5*time.Second)})
+	}
+	m := start(liveDoc(1, 0))
+	if view := ansi.Strip(m.View()); m.doc != nil || !strings.Contains(view, "37s old") {
+		t.Errorf("gave the score away on starting up:\n%s", view)
+	}
+	if m.refreshInterval() != refreshLive {
+		t.Error("not refreshing at the live rate while holding a live match back")
+	}
+	if start(testDoc()).doc == nil {
+		t.Error("held back a day without a match")
+	}
+}
+
+func TestApp_AlertsPanel(t *testing.T) {
+	var saved []time.Duration
+	m := send(model{}, tea.WindowSizeMsg{Width: 120, Height: 30}, docMsg{doc: asOf(liveDoc(0, 0), time.Hour)})
+	m.saveDelay = func(d time.Duration) error { saved = append(saved, d); return nil }
+	screen := func() string { return ansi.Strip(m.View()) }
+	expect := func(when string, wants ...string) {
+		t.Helper()
+		for _, want := range wants {
+			if !strings.Contains(screen(), want) {
+				t.Errorf("%s: missing %q:\n%s", when, want, screen())
+			}
+		}
 	}
 
-	// After the longest comes none; a delay set by hand moves to the next up.
-	for was, want := range map[time.Duration]time.Duration{3 * time.Minute: 0, 20 * time.Second: 30 * time.Second, time.Hour: 0} {
-		m.alertDelay = was
-		if got := send(m, key("d")).alertDelay; got != want {
-			t.Errorf("d after %v: %v, want %v", was, got, want)
-		}
+	expect("before", "alerts on · a to change")
+	m = send(m, key("a"))
+	expect("open", "Stream delay", "All alerts", "This match", "Hull City v Liverpool · enter to mute")
+
+	// Typing isn't applied until enter, and doesn't switch tabs.
+	m = send(m, key("3"), key("7"))
+	if len(saved) != 0 || m.delay != 0 || m.tab != tabOverview {
+		t.Errorf("applied while typing: %v, tab %d", saved, m.tab)
+	}
+	expect("typing", "37_")
+	m = send(m, key("enter"))
+	expect("set", "alerts on · 37s behind")
+	if quick := send(m, key("42"), key("enter")); quick.delay != 42*time.Second || quick.alertsOff {
+		t.Errorf("42 typed quickly: delay %v, alerts off %v", quick.delay, quick.alertsOff)
+	}
+	saved = saved[:1]
+	m = send(m, key("h"), key("l"), key("l"))
+	if want := []time.Duration{37 * time.Second, 36 * time.Second, 37 * time.Second, 38 * time.Second}; !slices.Equal(saved, want) {
+		t.Errorf("saved %v, want %v", saved, want)
+	}
+	// esc cancels typing, then closes.
+	m = send(m, key("9"), key("esc"))
+	if m.panel == nil || m.delay != 38*time.Second {
+		t.Errorf("esc while typing: panel %v, delay %v", m.panel, m.delay)
+	}
+
+	// Mute the match, then turn everything off.
+	m = send(m, key("j"), key("j"), key("enter"))
+	if !slices.Equal(m.muted, []string{"50"}) {
+		t.Errorf("muted %q", m.muted)
+	}
+	expect("muted", "enter to unmute", "match muted · 38s behind")
+	m = send(m, key("k"), key("enter"))
+	expect("off", "alerts off · 38s behind")
+	if m = send(m, key("esc")); m.panel != nil {
+		t.Error("esc did not close the panel")
+	}
+
+	// From any tab.
+	m = send(m, key("2"), key("+"), key("-"), key("-"))
+	if m.delay != 37*time.Second || m.notice != "scores and alerts 37s behind" {
+		t.Errorf("nudged to %v, notice %q", m.delay, m.notice)
+	}
+	m.delay = 0
+	if m = send(m, key("-")); m.delay != 0 {
+		t.Errorf("delay went to %v", m.delay)
 	}
 	m.saveDelay = func(time.Duration) error { return errors.New("disk full") }
-	if m = send(m, key("d")); !strings.Contains(m.notice, "disk full") {
+	if m = send(m, key("+")); !strings.Contains(m.notice, "disk full") {
 		t.Errorf("notice %q hides the failed save", m.notice)
+	}
+
+	// With another club's match selected, the panel offers the team's own.
+	m = send(m, key("5"), key("g"), key("a"))
+	expect("from Scores", "Hull City v Liverpool · enter to unmute")
+}
+
+func TestApp_PanelFitsTheWindow(t *testing.T) {
+	for _, size := range [][2]int{{160, 45}, {80, 24}, {40, 12}, {12, 5}} {
+		lines := strings.Split(send(loaded(size[0], size[1]), key("a")).View(), "\n")
+		if len(lines) != size[1] {
+			t.Errorf("%v: %d lines", size, len(lines))
+		}
+		for _, line := range lines {
+			if ansi.StringWidth(line) > size[0] {
+				t.Errorf("%v: too wide: %q", size, ansi.Strip(line))
+			}
+		}
 	}
 }
 
@@ -98,8 +195,7 @@ func TestLineupAlert(t *testing.T) {
 		{"muted", []string{"50"}, []*ticker.Document{lineupDoc(nil, nil), lineupDoc(hull, ours)}, nil},
 	} {
 		var got []string
-		// Not held back, whatever the delay.
-		m := send(model{muted: c.muted, alertDelay: time.Hour, notify: func(a alert) { got = append(got, a.title+"|"+a.body) }},
+		m := send(model{muted: c.muted, notify: func(a alert) { got = append(got, a.title+"|"+a.body) }},
 			tea.WindowSizeMsg{Width: 120, Height: 40})
 		for _, doc := range c.docs {
 			got = nil

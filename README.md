@@ -66,9 +66,9 @@ docker compose -f docker-compose.prod.yml up -d --build    # production
 directory (or just the file) over HTTP for the TUI — see
 **nginx / deployment notes** below for exactly how this project does it.
 
-Poll interval adapts to the mode just written: 60s while a match is live,
-5 minutes on matchday, 15 minutes idle. It also polls every 60s while any
-other match in the league is on, wakes at each kickoff, and polls every 2 minutes
+Poll interval adapts to the mode just written: 15s while the team's own match
+is live, 5 minutes on matchday, 15 minutes idle. It polls every 60s while only
+other league matches are on (they're never refetched faster than that), wakes at each kickoff, and polls every 2 minutes
 from 90 minutes before the team's own until both lineups are out. Everything besides the current
 scoreboard (table, fixtures, news) is refetched at most every 10 minutes, and
 if one of those sources fails its last good copy is reused for up to 6 hours.
@@ -310,15 +310,22 @@ bottom right corner when the window has room for it.
 
 While it's open, the TUI rings the terminal bell and sends a desktop
 notification (`notify-send` on Linux) for your team's lineup, kick-offs, goals, red
-cards and full time, in any competition. `a` turns alerts off and on, and the
-choice is remembered; turning them on sends a test one. `d` holds alerts back by 15 seconds to 3 minutes, so they don't
-get ahead of a broadcast; for another delay, set `ALERT_DELAY` (in seconds) in
-`~/.config/team-ticker-view/env`. It doesn't hold back lineups, or the scores on
-screen. `m` mutes a single
-match, or unmutes it: the open or selected one, or from the other tabs the match
-that's on, else the next. That's remembered too, and Fixtures marks it. During a match,
+cards and full time, in any competition.
+
+`a` opens the alerts and delay panel. The top right corner shows its settings
+on every tab, and they're all remembered:
+
+- **Stream delay** keeps everything shown (scores, game logs and alerts) at least
+  that far behind, so it doesn't get ahead of your stream. `←`/`→` change it by a
+  second, or type the seconds and press `enter`. `+` and `-` also nudge it from any
+  tab. It counts from when the backend read the data.
+- **All alerts** on or off; turning them on sends a test one.
+- **This match** mutes the open or selected match, or else the one that's on or
+  next. `m` does the same without the panel. Fixtures marks muted matches.
+
+During a match,
 `enter` on Overview opens its game log, or its lineups shortly before. Alerts trail the match by up to about
-a minute and a half, on top of ESPN's own delay. In Table, Fixtures and Scores,
+half a minute (kick-offs a little more), on top of ESPN's own delay. In Table, Fixtures and Scores,
 `↑`/`↓` select a row and `enter` opens its page; `esc` goes back.
 
 ### Installing
