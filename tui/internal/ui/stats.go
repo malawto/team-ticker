@@ -157,25 +157,28 @@ func perGameText(s ticker.StatRow) string {
 // or "=3rd" when level with another. Where neither direction is better, the
 // highest ranks first. It's "" when the figure can't be compared.
 func rankText(teams map[string]ticker.TeamPage, title string, s ticker.StatRow) string {
-	if s.Number == nil {
+	var numbers []float64
+	for _, t := range teams {
+		if other, ok := findStat(t.SeasonStats, title, s.Label); ok && other.Number != nil {
+			numbers = append(numbers, *other.Number)
+		}
+	}
+	return rankAmong(numbers, s.Number, s.Better)
+}
+
+// rankAmong is rankText for one of the clubs' numbers.
+func rankAmong(numbers []float64, n *float64, better string) string {
+	if n == nil || len(numbers) < 2 {
 		return ""
 	}
-	rank, level, compared := 1, 0, 0
-	for _, t := range teams {
-		other, ok := findStat(t.SeasonStats, title, s.Label)
-		if !ok || other.Number == nil {
-			continue
-		}
-		compared++
+	rank, level := 1, 0
+	for _, other := range numbers {
 		switch {
-		case *other.Number == *s.Number:
+		case other == *n:
 			level++ // includes the club itself
-		case (*other.Number < *s.Number) == (s.Better == "low"):
+		case (other < *n) == (better == "low"):
 			rank++
 		}
-	}
-	if compared < 2 {
-		return ""
 	}
 	if level > 1 {
 		return "=" + ordinal(rank)

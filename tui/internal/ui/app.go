@@ -80,11 +80,12 @@ type model struct {
 	offsets       [tabCount]int
 	newsIndex     int
 	teamNewsOnly  bool
-	playerSort    int // index into playerSorts
-	tableIndex    int // selected row on the table tab
-	scoresIndex   int // selected match on the scores tab
-	fixtureIndex  int // selected match on the fixtures tab, see ownMatches
-	categoryIndex int // selected category on the league stats tab
+	playerSort    int  // index into playerSorts
+	tableIndex    int  // selected row on the table tab
+	scoresIndex   int  // selected match on the scores tab
+	fixtureIndex  int  // selected match on the fixtures tab, see ownMatches
+	categoryIndex int  // selected category on the league stats tab
+	leaguePerGame bool // whether that tab ranks clubs per game, not by total
 
 	detail       *detailView // open page over the current tab, if any
 	detailOffset int
@@ -313,6 +314,8 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "s":
 		if m.tab == tabTeamStats || (m.detail != nil && m.detail.teamID != "") {
 			m.playerSort = (m.playerSort + 1) % len(playerSorts)
+		} else if m.tab == tabLeagueStats {
+			m.toggleLeagueRanking()
 		}
 	case "enter", "o":
 		if news := m.news(); m.tab == tabNews && m.newsIndex < len(news) {
@@ -550,7 +553,7 @@ func (m model) footerLine() string {
 	case m.tab == tabTeamStats:
 		keys = "↑↓ scroll · s sort squad · r refresh · q quit"
 	case m.tab == tabLeagueStats:
-		keys = "↑↓ category · PgUp/PgDn scroll · r refresh · q quit"
+		keys = "↑↓ category · s total/per game · PgUp/PgDn scroll · r refresh · q quit"
 	case m.tab == tabTable:
 		keys = "↑↓ select · enter team stats · r refresh · q quit"
 	case m.tab == tabScores || m.tab == tabFixtures:
