@@ -234,19 +234,31 @@ func formText(form string) string {
 	return b.String()
 }
 
-// tableLines renders the standings, dropping the W/D/L/goals columns and then
-// form as width shrinks.
-// tableLines is the league table; the row at index selected (-1 for none) is
-// highlighted, and is always on line selected+1.
+// tableTitle adds to a table's heading when it includes matches in progress.
+func tableTitle(d *ticker.Document, title string) string {
+	if len(d.LiveTable) == 0 {
+		return title
+	}
+	if title == "" {
+		return "As it stands"
+	}
+	return title + " · as it stands"
+}
+
+// tableLines is the league table, dropping the W/D/L/goals columns and then
+// form as width shrinks. While matches are on, a dot marks the teams playing
+// and arrows the places gained and lost. The row at index selected (-1 for
+// none) is highlighted, and is always on line selected+1.
 func tableLines(rows []ticker.TableRow, width, selected int) []string {
 	if len(rows) == 0 {
 		return nil
 	}
 	// An older backend sends no form or W/D/L; showing zeros would be wrong.
-	detailed, hasForm := false, false
+	detailed, hasForm, moving := false, false, false
 	for _, r := range rows {
 		detailed = detailed || r.Wins+r.Draws+r.Losses > 0
 		hasForm = hasForm || r.Form != ""
+		moving = moving || r.Playing || r.Change != 0
 	}
 	detailed = detailed && width >= 72
 	hasForm = hasForm && width >= 46
@@ -260,13 +272,17 @@ func tableLines(rows []ticker.TableRow, width, selected int) []string {
 	}
 
 	header := numbers("Pl", "W", "D", "L", "GF", "GA", "GD", "Pts")
-	fixed := 5 + ansi.StringWidth(header)
+	lead := 5
+	if moving {
+		lead += 5
+	}
+	fixed := lead + ansi.StringWidth(header)
 	if hasForm {
 		fixed += 7
 	}
 	nameWidth := min(26, max(3, width-fixed))
 
-	head := strings.Repeat(" ", 5) + padRight("Team", nameWidth) + header
+	head := strings.Repeat(" ", lead) + padRight("Team", nameWidth) + header
 	if hasForm {
 		head += "  Form"
 	}
@@ -274,7 +290,12 @@ func tableLines(rows []ticker.TableRow, width, selected int) []string {
 
 	var zones []string
 	for i, r := range rows {
-		line := padLeft(fmt.Sprint(r.Position), 3) + " " + padRight(r.Team, nameWidth) +
+		position := padLeft(fmt.Sprint(r.Position), 3) + " "
+		move := ""
+		if moving {
+			move = moveText(r, i != selected)
+		}
+		line := padRight(r.Team, nameWidth) +
 			numbers(fmt.Sprint(r.Played), fmt.Sprint(r.Wins), fmt.Sprint(r.Draws), fmt.Sprint(r.Losses),
 				fmt.Sprint(r.GoalsFor), fmt.Sprint(r.GoalsAgainst),
 				goalDifference(r.GoalDifference), fmt.Sprint(r.Points))
@@ -283,9 +304,11 @@ func tableLines(rows []ticker.TableRow, width, selected int) []string {
 			if hasForm {
 				line += "  " + padRight(r.Form, 5)
 			}
-			line = selectedStyle.Render(line)
+			line = selectedStyle.Render(position + move + line)
 		case r.IsTeam:
-			line = teamRowStyle.Render(line)
+			line = teamRowStyle.Render(position) + move + teamRowStyle.Render(line)
+		default:
+			line = position + move + line
 		}
 		line = zoneMark(r.Zone) + line
 		if hasForm && i != selected {
@@ -304,6 +327,25 @@ func tableLines(rows []ticker.TableRow, width, selected int) []string {
 		lines = append(lines, strings.Join(legend, "  "))
 	}
 	return fit(lines, width)
+}
+
+// moveText is five cells: a dot if the team is playing, then the places gained
+// or lost as things stand.
+func moveText(r ticker.TableRow, coloured bool) string {
+	dot, move, style := " ", "", dimStyle
+	if r.Playing {
+		dot = "●"
+	}
+	switch {
+	case r.Change > 0:
+		move, style = fmt.Sprintf("▲%d", r.Change), winStyle
+	case r.Change < 0:
+		move, style = fmt.Sprintf("▼%d", -r.Change), lossStyle
+	}
+	if move = padRight(move, 4); !coloured {
+		return dot + move
+	}
+	return errorStyle.Render(dot) + style.Render(move)
 }
 
 // fixtureLines is one line per upcoming match, marking those with muted alerts.

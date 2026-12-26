@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -122,6 +123,10 @@ OTHER_TEAMS_TTL_SECONDS = 60 * 60
 # ESPN corrects details in the first hours.
 MATCH_REPORT_TTL_SECONDS = 3 * 60 * 60
 MATCH_REPORT_SETTLES_AFTER = timedelta(hours=6)  # from kickoff
+# Lineups come out about an hour before kickoff. From this long before it, look
+# for them, and poll this often until the team's own are there.
+LINEUP_WINDOW = timedelta(minutes=90)
+POLL_INTERVAL_LINEUPS = 120
 LEADERS_LIMIT = 10
 
 # League-wide matches come from the scoreboard one month at a time: ESPN
@@ -129,6 +134,11 @@ LEADERS_LIMIT = 10
 # `dates=YYYYMM` works. The lookback has to be long enough to find each
 # team's last FORM_LENGTH league matches.
 LEAGUE_LOOKBACK_DAYS = 45
+# How many matches each club had completed in the months before that, which
+# the live table needs, hardly changes.
+COMPLETED_TTL_SECONDS = 24 * 60 * 60
+# How long after kickoff the standings may still be missing a match.
+STANDINGS_LAG = timedelta(hours=6)
 LEAGUE_SCORES_PAST_DAYS = 8
 LEAGUE_SCORES_FUTURE_DAYS = 10
 FORM_LENGTH = 5
@@ -392,6 +402,21 @@ def league_months(now: datetime) -> list[str]:
     return months
 
 
+def earlier_season_months(standings_data: Optional[dict], now: datetime) -> Optional[list[str]]:
+    """The season's YYYYMM months before league_months; None if the standings
+    don't say when it started."""
+    start = _parse_utc(((standings_data or {}).get("season") or {}).get("startDate"))
+    if start is None:
+        return None
+    first = league_months(now)[0]
+    day = max(start.date(), (now - timedelta(days=366)).date()).replace(day=1)
+    months = []
+    while f"{day:%Y%m}" < first:
+        months.append(f"{day:%Y%m}")
+        day = (day + timedelta(days=32)).replace(day=1)
+    return months
+
+
 class ExtrasCache:
     """Raw payloads for everything except the current scoreboard.
 
@@ -471,6 +496,7 @@ def fetch_extras(
         "team_stats": {},
         "team_rosters": {},
         "match_reports": {},
+        "completed_earlier": None,
         "league_months": [
             cache.get(
                 f"league_{month}",
@@ -481,6 +507,22 @@ def fetch_extras(
             for month in league_months(now)
         ],
     }
+    earlier = earlier_season_months(extras["standings"], now)
+    if earlier is not None:
+        # Only the counts are cached, not months of raw scoreboards.
+        counts = [
+            cache.get(
+                f"completed_{month}",
+                lambda month=month: completed_counts(
+                    fetch_json(session, config.scoreboard_url, params={"dates": month}),
+                    config.team_id,
+                ),
+                ttl=COMPLETED_TTL_SECONDS,
+            )
+            for month in earlier
+        ]
+        if None not in counts:
+            extras["completed_earlier"] = dict(sum(map(Counter, counts), Counter()))
     season = season_of(extras["standings"])
     if season:
         season_stats_url = SEASON_STATS_URL_TEMPLATE.format(
@@ -536,7 +578,7 @@ def fetch_extras(
         )
     # Only the condensed report is cached: a raw summary is about 400 KB.
     for event_id, match in reported_matches(extras, config.team_id, now).items():
-        live = match["state"] == "in"
+        live = match["state"] in ("pre", "in")  # "pre" is waiting for lineups
         settled = now - match["kickoff"] > MATCH_REPORT_SETTLES_AFTER
         extras["match_reports"][event_id] = cache.get(
             # Keyed by state so full time replaces the last live copy at once.
@@ -883,6 +925,96 @@ def team_events(scoreboard_data: Optional[dict], team_id: str) -> dict:
             if find_team_competition({"events": [event]}, team_id)
         ]
     }
+
+
+def completed_counts(scoreboard_data: Optional[dict], team_id: str) -> Optional[dict]:
+    """How many matches each team id completed in a scoreboard response; None
+    if there isn't one."""
+    if scoreboard_data is None:
+        return None
+    return dict(_completed(league_matches([scoreboard_data], team_id)))
+
+
+def _completed(matches: list[dict]) -> Counter:
+    return Counter(
+        side
+        for match in matches
+        if match["completed"]
+        for side in (match["home_id"], match["away_id"])
+    )
+
+
+def live_table(
+    table: list[dict], matches: list[dict], completed_earlier: Optional[dict], now: datetime
+) -> list[dict]:
+    """The standings as they'd be if every match in progress ended now; []
+    when there's nothing to add to the published ones.
+
+    Rows are as in `table`, plus `change`, the places gained (negative: lost),
+    and `playing`. ESPN's standings leave out a match until some time around
+    its end, so each club's games played, against how many of its matches have
+    started, says whether its latest is still to be added. `completed_earlier`
+    is each club's completed matches from before `matches`, or None if unknown.
+    """
+    recent = [
+        match
+        for match in matches
+        if (match["state"] == "in" or match["completed"])
+        and None not in (match["home_score"], match["away_score"])
+        and timedelta(0) <= now - _parse_utc(match["kickoff_utc"]) <= STANDINGS_LAG
+    ]
+    if not recent:
+        return []
+
+    completed = _completed(matches)
+    rows = []
+    added = False
+    for row in table:
+        club = row["team_id"]
+        own = [match for match in recent if club in (match["home_id"], match["away_id"])]
+        pending = playing = [match for match in own if match["state"] == "in"]
+        if completed_earlier is not None:
+            missing = (
+                completed_earlier.get(club, 0) + completed[club] + len(playing)
+                - (row["played"] or 0)
+            )
+            # Any other count means the matches and the standings don't agree
+            # on something older, such as an annulled result.
+            if 0 <= missing <= len(own):
+                pending = own[len(own) - missing:]
+        row = {**row, "playing": bool(playing)}
+        for match in pending:
+            added = True
+            scored, conceded = match["home_score"], match["away_score"]
+            if club == match["away_id"]:
+                scored, conceded = conceded, scored
+            points, result = (
+                (3, "wins") if scored > conceded
+                else (0, "losses") if scored < conceded
+                else (1, "draws")
+            )
+            for key, more in (
+                ("played", 1), (result, 1), ("points", points), ("goals_for", scored),
+                ("goals_against", conceded), ("goal_difference", scored - conceded),
+            ):
+                row[key] = (row[key] or 0) + more
+        rows.append(row)
+    if not added:
+        return []
+
+    def rank(row: dict) -> tuple:
+        return tuple(-(row[key] or 0) for key in ("points", "goal_difference", "goals_for"))
+
+    # Leagues that separate level teams some other way, such as head-to-head,
+    # show it in their standings; there, level teams keep their current order.
+    by_goals = [rank(row) for row in table] == sorted(rank(row) for row in table)
+    rows.sort(key=lambda row: (rank(row) if by_goals else rank(row)[:1], row["position"]))
+    return [
+        # What a place earns stays with the place.
+        {**row, "position": place["position"], "zone": place["zone"],
+         "change": row["position"] - place["position"]}
+        for row, place in zip(rows, table)
+    ]
 
 
 def form_by_team_id(matches: list[dict], length: int = FORM_LENGTH) -> dict[str, str]:
@@ -1437,9 +1569,19 @@ def scoreboard_days_under_way(
 
 
 def reported_matches(extras: dict, team_id: str, now: datetime) -> dict[str, dict]:
-    """State and kickoff, by event id, of every started match the document
-    shows: the league's recent scores, including matches in progress, and the
-    team's results in all competitions."""
+    """State and kickoff, by event id, of every match the document has a
+    report for: the league's recent scores, including matches in progress, the
+    team's results in all competitions, and matches about to start, for their
+    lineups."""
+    def lineups_due(match: dict) -> bool:
+        until = _parse_utc(match["kickoff_utc"]) - now
+        return -KICKOFF_GRACE <= until <= LINEUP_WINDOW
+
+    upcoming = [
+        {**match, "state": "pre"}
+        for match in upcoming_fixtures(extras.get("fixtures"), team_id, now)
+        if lineups_due(match)
+    ]
     results = [
         {**match, "state": "post"} for match in recent_results(extras.get("results"), team_id)
     ]
@@ -1448,14 +1590,15 @@ def reported_matches(extras: dict, team_id: str, now: datetime) -> dict[str, dic
         for match in league_scores(
             league_matches(extras.get("league_months") or [], team_id), now
         )
-        if match["state"] in ("in", "post") and match["home_score"] is not None
+        if (match["state"] in ("in", "post") and match["home_score"] is not None)
+        or (match["state"] == "pre" and lineups_due(match))
     ]
     return {
         match["event_id"]: {
             "state": match["state"],
             "kickoff": _parse_utc(match["kickoff_utc"]),
         }
-        for match in results + recent
+        for match in upcoming + results + recent
         if match["event_id"].isdigit()
     }
 
@@ -1555,9 +1698,30 @@ def report_events(key_events: Any, sides: dict[str, str]) -> list[dict]:
     return events
 
 
+def match_lineups(rosters: Any) -> Optional[dict]:
+    """Each side's formation, starting eleven and bench; None until a lineup
+    is announced. A side that isn't out yet has no starters."""
+    lineups = {side: {"formation": "", "starters": [], "bench": []} for side in ("home", "away")}
+    for entry in rosters or []:
+        lineup = lineups.get(entry.get("homeAway"))
+        if lineup is None:
+            continue
+        lineup["formation"] = entry.get("formation") or ""
+        for player in entry.get("roster") or []:
+            position = (player.get("position") or {}).get("abbreviation") or ""
+            lineup["starters" if player.get("starter") else "bench"].append(
+                {
+                    "name": (player.get("athlete") or {}).get("displayName") or "",
+                    "jersey": str(player.get("jersey") or ""),
+                    "position": "" if position == "SUB" else position,
+                }
+            )
+    return lineups if any(lineup["starters"] for lineup in lineups.values()) else None
+
+
 def match_report(summary: Optional[dict]) -> Optional[dict]:
-    """A match's log and statistics so far, condensed from ESPN's match
-    summary; None if the summary is missing or has neither."""
+    """A match's lineups, log and statistics so far, condensed from ESPN's
+    match summary; None if the summary is missing or has none of them."""
     header = (summary or {}).get("header") or {}
     competition = (header.get("competitions") or [{}])[0]
     competitors = {
@@ -1580,7 +1744,10 @@ def match_report(summary: Optional[dict]) -> Optional[dict]:
         summary.get("keyEvents"), {ids["home"]: "home", ids["away"]: "away"}
     )
     stats = report_stats(by_team.get(ids["home"], {}), by_team.get(ids["away"], {}))
-    if not events and not stats:
+    if ((competition.get("status") or {}).get("type") or {}).get("state") == "pre":
+        stats = []  # all zeros, if any
+    lineups = match_lineups(summary.get("rosters"))
+    if not events and not stats and not lineups:
         return None
 
     game = summary.get("gameInfo") or {}
@@ -1607,6 +1774,7 @@ def match_report(summary: Optional[dict]) -> Optional[dict]:
         "venue": (game.get("venue") or {}).get("fullName") or "",
         "attendance": _safe_int(game.get("attendance")) or None,
         "referee": referee,
+        "lineups": lineups,
         "events": events,
         "stats": stats,
     }
@@ -1800,10 +1968,15 @@ def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
         (extras.get("fixtures") or {}).get("team") or {}
     ).get("displayName")
 
+    # Places in separate groups can't be compared.
+    groups = (extras.get("standings") or {}).get("children") or []
+
     return {
         "team": team_name or "",
         "league": (extras.get("standings") or {}).get("name") or "",
         "standings": table,
+        "live_table": live_table(table, matches, extras.get("completed_earlier"), now)
+        if len(groups) == 1 else [],
         "fixtures": upcoming_fixtures(extras.get("fixtures"), team_id, now),
         "results": recent_results(extras.get("results"), team_id),
         "league_matches": league_scores(matches, now),
@@ -1958,7 +2131,8 @@ def run() -> dict:
 
 def next_interval(document: dict, now: datetime) -> float:
     """Seconds until the next cycle: the mode's interval, but the live rate
-    while any league match is on, and never sleeping through a kickoff."""
+    while any league match is on, and never sleeping through a kickoff or the
+    announcement of the team's lineup."""
     interval = POLL_INTERVAL_BY_MODE.get(document["mode"], POLL_INTERVAL_IDLE)
     matches = document.get("league_matches") or []
     if any(match["state"] == "in" for match in matches):
@@ -1973,6 +2147,15 @@ def next_interval(document: dict, now: datetime) -> float:
             continue
         until = (kickoff - now).total_seconds()
         interval = min(interval, max(until, POLL_INTERVAL_LIVE))
+
+    for fixture in (document.get("fixtures") or [])[:1]:
+        kickoff = _parse_utc(fixture["kickoff_utc"])
+        report = (document.get("match_reports") or {}).get(fixture.get("event_id")) or {}
+        lineups = (report.get("lineups") or {}).values()
+        if kickoff is None or (lineups and all(side["starters"] for side in lineups)):
+            continue
+        until = (kickoff - LINEUP_WINDOW - now).total_seconds()
+        interval = min(interval, max(until, POLL_INTERVAL_LINEUPS))
     return interval
 
 

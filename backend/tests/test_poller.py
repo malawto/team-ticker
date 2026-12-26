@@ -28,6 +28,8 @@ from poller import (
     league_leaders,
     league_matches,
     league_months,
+    earlier_season_months,
+    live_table,
     league_scores,
     make_session,
     match_events,
@@ -1193,6 +1195,25 @@ class MatchReportTests(unittest.TestCase):
         self.assertEqual((report["venue"], report["attendance"], report["referee"]), ("Goodison", 100, "Ref"))
         self.assertIsNone(report["shootout"])
 
+    def test_lineups_before_kickoff(self):
+        def player(name, number, position, starter):
+            return {"starter": starter, "jersey": number, "athlete": {"displayName": name},
+                    "position": {"abbreviation": position}}
+        summary = _summary((), {"totalShots": 0}, {"totalShots": 0})
+        summary["header"]["competitions"][0]["status"]["type"]["state"] = "pre"
+        summary["rosters"] = [{"homeAway": "home"}, {"homeAway": "away", "roster": []}]
+        self.assertIsNone(match_report(summary))  # not out yet
+        summary["rosters"][1] = {"homeAway": "away", "formation": "4-3-3", "roster": [
+            player("Keeper", "1", "G", True), player("Reserve", "7", "SUB", False)]}
+        report = match_report(summary)
+        self.assertEqual(report["stats"], [])
+        self.assertEqual(report["lineups"], {
+            "home": {"formation": "", "starters": [], "bench": []},
+            "away": {"formation": "4-3-3",
+                     "starters": [{"name": "Keeper", "jersey": "1", "position": "G"}],
+                     "bench": [{"name": "Reserve", "jersey": "7", "position": ""}]},
+        })
+
     def test_shootout_score(self):
         report = match_report(_summary([_key_event("halftime")], shootoutScore=6.0))
         self.assertEqual(report["shootout"], {"home": 6, "away": 6})
@@ -1238,6 +1259,93 @@ class MatchReportTests(unittest.TestCase):
             {k: m["state"] for k, m in reported_matches(extras, "364", NOW).items()},
             {"1": "post", "4": "post", "6": "in"},
         )
+
+    def test_reported_matches_covers_matches_about_to_start(self):
+        extras = {
+            "league_months": [{"events": [
+                {**_event("2026-12-26T15:00Z", ARSENAL, EVERTON), "id": "1"}]}],
+            "fixtures": {"events": [
+                {**_event("2026-12-26T15:30Z", LIVERPOOL, MAN_CITY, slug="eng.fa"), "id": "2"}]},
+        }
+        def due(hour, minute):
+            now = datetime(2026, 12, 26, hour, minute, tzinfo=timezone.utc)
+            return {k: m["state"] for k, m in reported_matches(extras, "364", now).items()}
+        self.assertEqual(due(13, 0), {})
+        self.assertEqual(due(13, 40), {"1": "pre"})
+        self.assertEqual(due(14, 10), {"2": "pre", "1": "pre"})
+        self.assertEqual(due(16, 0), {})  # postponed
+
+
+class LiveTableTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 26, 16, 0, tzinfo=timezone.utc)
+    EARLIER = {"359": 2, "368": 2, "364": 3, "382": 3}
+
+    def _standings(self, **more):
+        rows = {
+            "Arsenal": (ARSENAL, 1, 3, 7, 5), "Everton": (EVERTON, 2, 3, 6, 4),
+            "Liverpool": (LIVERPOOL, 3, 3, 6, 2), "City": (MAN_CITY, 4, 3, 5, 1), **more}
+        table = full_table_from_standings(
+            _standings_with([_standings_entry(*row) for row in rows.values()]), "364")
+        table[0]["zone"] = "Champions League"
+        return table
+
+    def _live(self, table, *events, earlier=EARLIER):
+        played = _event("2026-12-10T15:00Z", ARSENAL, EVERTON, "post", (0, 0))
+        matches = league_matches([{"events": [played, *events]}], "364")
+        return [(row["team"], row["position"], row["points"], row["played"], row["change"], row["playing"])
+                for row in live_table(table, matches, earlier, self.NOW)]
+
+    def _match(self, state="in", score=(1, 0)):
+        return _event("2026-12-26T14:15Z", LIVERPOOL, ARSENAL, state, score)
+
+    AHEAD = [("Liverpool", 1, 9, 4, 2, True), ("Arsenal", 2, 7, 4, -1, True),
+             ("Everton", 3, 6, 3, -1, False), ("Manchester City", 4, 5, 3, 0, False)]
+
+    def test_adds_matches_in_progress(self):
+        self.assertEqual(self._live(self._standings(), self._match()), self.AHEAD)
+        self.assertEqual(self._live(self._standings(), self._match(), earlier=None), self.AHEAD)
+        matches = league_matches([{"events": [self._match()]}], "364")
+        table = live_table(self._standings(), matches, None, self.NOW)
+        self.assertEqual([row["zone"] for row in table], ["Champions League", "", "", ""])
+        self.assertEqual((table[0]["goal_difference"], table[1]["goal_difference"]), (3, 4))
+
+    def test_nothing_to_add(self):
+        self.assertEqual(self._live(self._standings()), [])
+        self.assertEqual(self._live(self._standings(), self._match("pre", (0, 0))), [])
+        self.assertEqual(self._live([], self._match()), [])
+
+    def test_never_counts_a_match_twice_or_drops_it(self):
+        # Finished, but the standings don't have it yet.
+        behind = self._live(self._standings(), self._match("post"))
+        self.assertEqual([row[:5] for row in behind], [row[:5] for row in self.AHEAD])
+        self.assertFalse(any(row[5] for row in behind))
+        # The standings already have it, whether or not it shows as finished.
+        counted = self._standings(Arsenal=(ARSENAL, 1, 4, 7, 4), Liverpool=(LIVERPOOL, 3, 4, 9, 3))
+        for state in ("in", "post"):
+            self.assertEqual(self._live(counted, self._match(state)), [])
+
+    def test_level_teams_keep_their_order_without_a_goals_rule(self):
+        # Liverpool above Everton on 6 points despite the worse difference:
+        # not a league that goes by goals.
+        table = self._standings(Everton=(LIVERPOOL, 2, 3, 6, 2), Liverpool=(EVERTON, 3, 3, 6, 4))
+        order = [row[0] for row in self._live(table, _event("2026-12-26T15:00Z", MAN_CITY, ARSENAL, "in", (1, 1)))]
+        self.assertEqual(order, ["Arsenal", "Liverpool", "Everton", "Manchester City"])
+
+    def test_earlier_season_months(self):
+        def months(start):
+            return earlier_season_months({"season": {"startDate": start}}, self.NOW)
+        self.assertEqual(months("2026-08-10T04:00Z"), ["202608", "202609", "202610"])
+        self.assertEqual(months("2026-12-01T04:00Z"), [])
+        self.assertIsNone(earlier_season_months(None, self.NOW))
+
+    def test_sections_count_earlier_months(self):
+        extras = {
+            "standings": _standings_with([_standings_entry(LIVERPOOL, 1, 4, 9, 3), _standings_entry(ARSENAL, 2, 4, 7, 4)]),
+            "league_months": [{"events": [self._match()]}],
+        }
+        self.assertEqual(build_sections({**extras, "completed_earlier": {"364": 3, "359": 3}}, "364", self.NOW)["live_table"], [])
+        live = build_sections({**extras, "completed_earlier": {"364": 4, "359": 4}}, "364", self.NOW)["live_table"]
+        self.assertEqual([row["points"] for row in live], [12, 7])
 
 
 class LiveLeagueMatchTests(unittest.TestCase):
@@ -1345,7 +1453,18 @@ class LiveLeagueMatchTests(unittest.TestCase):
         self.assertEqual(interval(45, "in"), 60)
         self.assertEqual(interval(120, "post"), 900)
         self.assertEqual(interval(-60, mode="live"), 60)
-        self.assertEqual(interval(120, "post", fixtures=[{"kickoff_utc": "2026-12-26T17:05Z"}]), 300)
+        def before_own(until, **report):
+            kickoff = self.KICKOFF + timedelta(minutes=until)
+            return next_interval(
+                {"mode": "idle", "fixtures": [{"event_id": "9", "kickoff_utc": kickoff.isoformat()}],
+                 "match_reports": {"9": report} if report else {}}, self.KICKOFF)
+        out, awaited = {"starters": [{}]}, {"starters": []}
+        self.assertEqual(before_own(120), 900)
+        self.assertEqual(before_own(95), 300)  # wakes when lineups are due
+        self.assertEqual(before_own(80), 120)
+        self.assertEqual(before_own(80, lineups={"home": out, "away": awaited}), 120)
+        self.assertEqual(before_own(80, lineups={"home": out, "away": out}), 900)
+        self.assertEqual(before_own(5, lineups={"home": out, "away": out}), 300)
 
 
 if __name__ == "__main__":

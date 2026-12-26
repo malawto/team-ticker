@@ -75,7 +75,42 @@ func reportLines(match ticker.LeagueMatch, r ticker.MatchReport, width int) []st
 		left := min(width-reportStatsWidth-3, 80)
 		body = columns(log, stats, left)
 	}
+	body = joinSections(body, section("Lineups", lineupLines(r, width)))
 	return fit(append(append(section(title, head), ""), body...), width)
+}
+
+// lineupLines is both sides' lineups, beside each other if there's room, or
+// nil until one is out.
+func lineupLines(r ticker.MatchReport, width int) []string {
+	if r.Lineups == nil {
+		return nil
+	}
+	const sideWidth = 36
+	side := func(club string, l ticker.Lineup) []string {
+		title := strings.TrimSpace(club + " " + l.Formation)
+		if len(l.Starters) == 0 {
+			return []string{headingStyle.Render(title), dimStyle.Render("Not announced yet.")}
+		}
+		lines := []string{headingStyle.Render(title)}
+		player := func(p ticker.LineupPlayer) string {
+			return padLeft(p.Jersey, 3) + "  " + padRight(p.Name, 24) + " "
+		}
+		for _, p := range l.Starters {
+			lines = append(lines, player(p)+dimStyle.Render(p.Position))
+		}
+		if len(l.Bench) > 0 {
+			lines = append(lines, dimStyle.Render("Bench"))
+		}
+		for _, p := range l.Bench {
+			lines = append(lines, dimStyle.Render(player(p)))
+		}
+		return lines
+	}
+	home, away := side(r.HomeAbbreviation, r.Lineups.Home), side(r.AwayAbbreviation, r.Lineups.Away)
+	if width >= 2*sideWidth+3 {
+		return columns(home, away, sideWidth)
+	}
+	return fit(joinSections(home, away), width)
 }
 
 // reportEventLines is one line per event: when, which club, what, and who.
@@ -239,6 +274,18 @@ func currentMatch(d *ticker.Document) (ticker.LeagueMatch, bool) {
 	return match, ok
 }
 
+// overviewMatch is the match enter opens from Overview: the current one, or
+// the next once a lineup is out.
+func overviewMatch(d *ticker.Document) (ticker.LeagueMatch, bool) {
+	if match, ok := currentMatch(d); ok {
+		return match, true
+	}
+	if len(d.Fixtures) == 0 || d.MatchReports[d.Fixtures[0].EventID].Lineups == nil {
+		return ticker.LeagueMatch{}, false
+	}
+	return asLeagueMatch(d, d.Fixtures[0]), true
+}
+
 // latestMatch finds a match again in new data. The team's own current match
 // comes first, being the most up to date.
 func latestMatch(d *ticker.Document, was ticker.LeagueMatch) (ticker.LeagueMatch, bool) {
@@ -275,7 +322,7 @@ func (m *model) openOwnMatch() {
 			m.notice = "no report for this match"
 			return
 		}
-	} else if _, ok := m.doc.Teams[own[m.fixtureIndex].OpponentID]; !ok {
+	} else if _, ok := m.doc.Teams[own[m.fixtureIndex].OpponentID]; !ok && m.doc.MatchReports[match.EventID].Lineups == nil {
 		m.notice = "no league stats for " + own[m.fixtureIndex].Opponent
 		return
 	}

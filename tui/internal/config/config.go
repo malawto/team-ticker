@@ -10,12 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Path is where settings are read from and written to:
 // ~/.config/team-ticker-view/env, one KEY=value per line:
-// TICKER_URL, ALERTS (on or off), and MUTED_MATCHES (event ids).
+// TICKER_URL, ALERTS (on or off), ALERT_DELAY (seconds), and
+// MUTED_MATCHES (event ids).
 func Path() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -43,6 +46,24 @@ func SaveAlerts(on bool) error {
 		return save("ALERTS", "on")
 	}
 	return save("ALERTS", "off")
+}
+
+// LoadAlertDelay is how long match alerts are held back; zero unless set.
+func LoadAlertDelay() (time.Duration, error) {
+	value, err := load("ALERT_DELAY")
+	if err != nil || value == "" {
+		return 0, err
+	}
+	seconds, err := strconv.Atoi(value)
+	if err != nil || seconds < 0 || seconds > 3600 {
+		return 0, fmt.Errorf("ALERT_DELAY is %q in the settings file; it should be a number of seconds up to 3600", value)
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
+// SaveAlertDelay remembers how long to hold match alerts back.
+func SaveAlertDelay(delay time.Duration) error {
+	return save("ALERT_DELAY", fmt.Sprint(int(delay.Seconds())))
 }
 
 // LoadMuted is the event ids of the matches whose alerts are off.
