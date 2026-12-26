@@ -298,7 +298,7 @@ running backend and refreshes itself every minute.
 | 4 Fixtures | The team's upcoming matches and results in all competitions; `enter` opens the same match pages as Scores (upcoming matches need a league opponent) |
 | 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a started one's game log, updating while it's on (goals with running score, cards, substitutions) and match stats (the better figure in green), with the lineups; otherwise the two clubs' season stats side by side with the league average, and the lineups once they're out, about an hour before kick-off |
 | 6 Team Stats | Team season stats with each figure's league rank and the league average (green better, red worse), and the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined) |
-| 7 League Stats | The league's top scorers and assists, and every club ranked by any team stat (goals, fouls, foul differential, ...): `↑`/`↓` pick a category, `PgUp`/`PgDn` scroll the ranking |
+| 7 League Stats | The league's top scorers and assists, and every club ranked by any team stat (goals, fouls, foul differential, ...): `↑`/`↓` pick a category, `s` switches between ranking by season total (the default) and per game, `PgUp`/`PgDn` scroll the ranking. Percentages and completion rates are always ranked by percentage |
 
 During and after a match, Overview also shows both teams' match stats
 (possession, shots, corners, passing, cards) under the score.

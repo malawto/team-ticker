@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/mikelawton/team-ticker-view/internal/ticker"
 )
@@ -65,20 +66,50 @@ func categoryLines(categories []leagueCategory, selected int) (lines []string, a
 	return lines, at
 }
 
-// rankingLines is every club in order for one season stat, best first.
-func rankingLines(d *ticker.Document, c leagueCategory, width int) []string {
+// totalOf is a figure's season total, or its comparable number if it's a
+// percentage or a ratio, which has no total to rank by.
+func totalOf(s ticker.StatRow) *float64 {
+	if total, err := strconv.ParseFloat(s.Value, 64); err == nil {
+		return &total
+	}
+	return s.Number
+}
+
+// hasPerGame is whether a category can be ranked per game as well as by
+// total.
+func hasPerGame(d *ticker.Document, c leagueCategory) bool {
+	for _, t := range d.Teams {
+		if s, ok := findStat(t.SeasonStats, c.group, c.label); ok && s.PerGame != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// rankingLines is every club in order for one season stat, best first, by
+// total or per game.
+func rankingLines(d *ticker.Document, c leagueCategory, width int, perGame bool) []string {
 	type entry struct {
 		id, name string
 		stat     ticker.StatRow
+		number   *float64 // what it's ranked by
 	}
 	var entries []entry
+	var numbers []float64
 	for id, t := range d.Teams {
 		if s, ok := findStat(t.SeasonStats, c.group, c.label); ok {
-			entries = append(entries, entry{id, t.Name, s})
+			number := s.Number
+			if !perGame {
+				number = totalOf(s)
+			}
+			if number != nil {
+				numbers = append(numbers, *number)
+			}
+			entries = append(entries, entry{id, t.Name, s, number})
 		}
 	}
 	slices.SortFunc(entries, func(a, b entry) int {
-		x, y := a.stat.Number, b.stat.Number
+		x, y := a.number, b.number
 		order := 0
 		switch {
 		case x == nil && y != nil:
@@ -98,13 +129,23 @@ func rankingLines(d *ticker.Document, c leagueCategory, width int) []string {
 		order = "lowest first"
 	}
 	nameWidth := min(26, max(3, width-statRankWidth-2-statValueWidth-statPerGameWidth))
+	sorted, total, rate := "Ranked by percentage", dimStyle, dimStyle
+	switch {
+	case !hasPerGame(d, c):
+	case perGame:
+		sorted, rate = "Ranked per game · press s for total", sortedColumnStyle
+	default:
+		sorted, total = "Ranked by total · press s for per game", sortedColumnStyle
+	}
 	lines := []string{
 		headingStyle.Render(c.label) + dimStyle.Render(" · "+order),
-		dimStyle.Render(padLeft("Rank", statRankWidth) + "  " + padRight("Team", nameWidth) +
-			padLeft("Total", statValueWidth) + padLeft("Per game", statPerGameWidth)),
+		dimStyle.Render(sorted),
+		// Only the labels are styled, so the underline doesn't run into the padding.
+		dimStyle.Render(padLeft("Rank", statRankWidth)+"  "+padRight("Team", nameWidth)+padLeft("", statValueWidth-len("Total"))) +
+			total.Render("Total") + padLeft("", statPerGameWidth-len("Per game")) + rate.Render("Per game"),
 	}
 	for _, e := range entries {
-		line := padLeft(rankText(d.Teams, c.group, e.stat), statRankWidth) + "  " +
+		line := padLeft(rankAmong(numbers, e.number, e.stat.Better), statRankWidth) + "  " +
 			padRight(e.name, nameWidth) + padLeft(e.stat.Value, statValueWidth)
 		rate := perGameText(e.stat)
 		if row, ok := standingFor(d, e.id); ok && row.IsTeam {
@@ -138,7 +179,28 @@ func (m model) leaguePanel() []string {
 	if c.leaders != nil {
 		return append(position, leaderLines(c.label, c.leaders, width)...)
 	}
-	return append(position, rankingLines(m.doc, c, width)...)
+	return append(position, rankingLines(m.doc, c, width, m.leaguePerGame)...)
+}
+
+// toggleLeagueRanking switches the league stats tab between ranking clubs by
+// total and per game.
+func (m *model) toggleLeagueRanking() {
+	if m.doc == nil {
+		return
+	}
+	categories := leagueCategories(m.doc)
+	if m.categoryIndex >= len(categories) {
+		return
+	}
+	switch c := categories[m.categoryIndex]; {
+	case c.leaders != nil:
+		m.notice = "players are ranked by total only"
+	case !hasPerGame(m.doc, c):
+		m.notice = c.label + " is ranked by percentage only"
+	default:
+		m.leaguePerGame = !m.leaguePerGame
+		m.offsets[tabLeagueStats] = 0
+	}
 }
 
 // leagueStatsView is the league stats tab at the current scroll position.

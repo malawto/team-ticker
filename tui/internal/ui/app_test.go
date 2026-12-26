@@ -518,6 +518,43 @@ func TestApp_LeagueStats(t *testing.T) {
 	}
 }
 
+func TestApp_LeagueStatsByTotalOrPerGame(t *testing.T) {
+	// Liverpool have more shots, but from more matches.
+	doc := testDoc()
+	doc.Leaders = ticker.Leaders{Goals: []ticker.Leader{{Player: "Scorer", Value: 9}}}
+	groups := func(value, perGame string, rate, accuracy float64) []ticker.StatGroup {
+		return []ticker.StatGroup{{Title: "Attack", Stats: []ticker.StatRow{
+			{Label: "Shots", Value: value, PerGame: perGame, Number: &rate, Better: "high"},
+			{Label: "Shot accuracy", Value: "30%", Number: &accuracy, Better: "high"},
+		}}}
+	}
+	doc.Teams = map[string]ticker.TeamPage{
+		"364": {Name: "Liverpool", SeasonStats: groups("102", "6.0", 6, 30.1)},
+		"101": {Name: "Team 1", SeasonStats: groups("99", "6.2", 6.188, 30.4)},
+	}
+	doc.LeagueAverages = groups("100", "6.1", 6.1, 30.2)
+	m := send(loaded(80, 24), docMsg{doc: doc}, key("7"))
+	expect := func(wants ...string) {
+		t.Helper()
+		view := ansi.Strip(m.View())
+		for _, want := range wants {
+			if !strings.Contains(view, want) {
+				t.Errorf("lacks %q:\n%s", want, view)
+			}
+		}
+	}
+	m = send(m, key("s"))
+	expect("players are ranked by total only")
+	m = send(m, key("j"))
+	expect("Ranked by total · press s for per game", "1st  Liverpool", "2nd  Team 1", "s total/per game")
+	m = send(m, key("s"))
+	expect("Ranked per game · press s for total", "1st  Team 1", "2nd  Liverpool")
+	m = send(m, key("j"), key("s"))
+	expect("Ranked by percentage", "1st  Team 1", "Shot accuracy is ranked by percentage only")
+	m = send(m, key("k"), key("s"))
+	expect("Ranked by total", "1st  Liverpool")
+}
+
 func TestApp_AllTabsNamedIn80Columns(t *testing.T) {
 	bar := ansi.Strip(loaded(80, 24).tabBar())
 	if ansi.StringWidth(bar) > 80 || !strings.Contains(bar, "7 League Stats") {
