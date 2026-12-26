@@ -149,22 +149,26 @@ NEWS_LIMIT = 30  # each, for team news and for general news
 ESPN_NEWS_FETCH_LIMIT = 30
 
 # Everything besides the live score changes slowly, so it isn't refetched on
-# every 60s live cycle. If a source fails, its last good copy is reused for
+# every live cycle. If a source fails, its last good copy is reused for
 # up to EXTRAS_MAX_STALE_SECONDS before being dropped.
 EXTRAS_TTL_SECONDS = 600
 EXTRAS_MAX_STALE_SECONDS = 6 * 3600
+# The team's own scoreboard is refetched every cycle. A failed fetch reuses the
+# last copy, but only briefly: an old one would pass for the current score.
+SCOREBOARD_MAX_STALE_SECONDS = 180
 
 # How long after kickoff a match still counts as "on" even if the local
 # calendar date has since rolled over.
 MATCH_WINDOW = timedelta(hours=4)
 
 # While a league match is on, its day's scoreboard and its report are
-# refetched every cycle. The TTL is just under the live poll interval, so
-# they're never skipped, but a failed fetch still reuses the last good copy.
-LIVE_TTL_SECONDS = 30
+# refetched every minute. The TTL is just under POLL_INTERVAL_LEAGUE_LIVE, so
+# a cycle at that rate never skips them, while the faster cycles of the team's
+# own match mostly do. A failed fetch still reuses the last good copy.
+LIVE_TTL_SECONDS = 50
 # ESPN's scoreboard days run on US Eastern time.
 SCOREBOARD_TZ = ZoneInfo("America/New_York")
-# After a scheduled kickoff, poll at the live rate for this long waiting for
+# After a scheduled kickoff, poll every minute for this long waiting for
 # the match to show as started.
 KICKOFF_GRACE = timedelta(minutes=30)
 
@@ -185,7 +189,10 @@ REQUEST_TIMEOUT_SECONDS = 10
 # Poll interval after a cycle lands on each mode — matches ESPN data's
 # actual update cadence: live scores move fast, a scheduled/finished match
 # doesn't change for a while, and idle (table/headlines) changes slower still.
-POLL_INTERVAL_LIVE = 60
+# "live" is the team's own match; ESPN lets its responses be cached for 5 to 10
+# seconds, so polling much faster would gain little.
+POLL_INTERVAL_LIVE = 15
+POLL_INTERVAL_LEAGUE_LIVE = 60  # while only other league matches are on
 POLL_INTERVAL_MATCHDAY = 300
 POLL_INTERVAL_IDLE = 900
 
@@ -430,7 +437,11 @@ class ExtrasCache:
         self._entries: dict[str, tuple[float, Any]] = {}
 
     def get(
-        self, key: str, fetch: Callable[[], Any], ttl: float = EXTRAS_TTL_SECONDS
+        self,
+        key: str,
+        fetch: Callable[[], Any],
+        ttl: float = EXTRAS_TTL_SECONDS,
+        max_stale: float = EXTRAS_MAX_STALE_SECONDS,
     ) -> Any:
         now = self._clock()
         cached = self._entries.get(key)
@@ -441,7 +452,7 @@ class ExtrasCache:
         if value is not None:
             self._entries[key] = (now, value)
             return value
-        if cached and now - cached[0] < EXTRAS_MAX_STALE_SECONDS:
+        if cached and now - cached[0] < max_stale:
             log.warning("reusing last good copy of %s", key)
             return cached[1]
         return None
@@ -2046,7 +2057,8 @@ def run_once(
 ) -> dict:
     """A single fetch-detect-write cycle."""
     now = datetime.now(timezone.utc)
-    extras = fetch_extras(session, config, cache or ExtrasCache(), now)
+    cache = cache or ExtrasCache()
+    extras = fetch_extras(session, config, cache, now)
 
     scoreboard_url = config.scoreboard_url
     slug = current_competition_slug(
@@ -2056,7 +2068,12 @@ def run_once(
         log.info("today's match is in %s, not %s", slug, config.league)
         scoreboard_url = SCOREBOARD_URL_TEMPLATE.format(league=slug)
 
-    scoreboard_data = fetch_scoreboard(session, scoreboard_url)
+    scoreboard_data = cache.get(
+        f"scoreboard_{scoreboard_url}",
+        lambda: fetch_scoreboard(session, scoreboard_url),
+        ttl=0,
+        max_stale=SCOREBOARD_MAX_STALE_SECONDS,
+    )
     if scoreboard_url == config.scoreboard_url:
         # The league's scores were read moments earlier. Listed last, this
         # reading overrides them for the team's match, so the document can't
@@ -2078,6 +2095,11 @@ def run_once(
     # Covers cup and European matches in progress, which the league's
     # scores don't include.
     extras["match_reports"].update(own_report)
+    # Also saves fetch_extras from fetching this report again, and is there to
+    # fall back on if the next fetch fails.
+    state = "in" if mode_result["mode"] == "live" else "post"
+    for event_id, report in own_report.items():
+        cache.get(f"match_report_{event_id}_{state}", lambda report=report: report, ttl=0)
 
     document = build_ticker_document(
         mode_result, build_sections(extras, config.team_id, now)
@@ -2130,13 +2152,13 @@ def run() -> dict:
 
 
 def next_interval(document: dict, now: datetime) -> float:
-    """Seconds until the next cycle: the mode's interval, but the live rate
-    while any league match is on, and never sleeping through a kickoff or the
+    """Seconds until the next cycle: the mode's interval, but every minute
+    while any other league match is on, and never sleeping through a kickoff or the
     announcement of the team's lineup."""
     interval = POLL_INTERVAL_BY_MODE.get(document["mode"], POLL_INTERVAL_IDLE)
     matches = document.get("league_matches") or []
     if any(match["state"] == "in" for match in matches):
-        return min(interval, POLL_INTERVAL_LIVE)
+        return min(interval, POLL_INTERVAL_LEAGUE_LIVE)
     kickoffs = [
         _parse_utc(match["kickoff_utc"])
         for match in [m for m in matches if m["state"] == "pre"]
@@ -2146,7 +2168,7 @@ def next_interval(document: dict, now: datetime) -> float:
         if kickoff is None or now - kickoff > KICKOFF_GRACE:
             continue
         until = (kickoff - now).total_seconds()
-        interval = min(interval, max(until, POLL_INTERVAL_LIVE))
+        interval = min(interval, max(until, POLL_INTERVAL_LEAGUE_LIVE))
 
     for fixture in (document.get("fixtures") or [])[:1]:
         kickoff = _parse_utc(fixture["kickoff_utc"])

@@ -19,7 +19,7 @@ import (
 type AlertSettings struct {
 	On        bool
 	SaveOn    func(on bool) error
-	Delay     time.Duration // so alerts don't get ahead of a broadcast
+	Delay     time.Duration // of everything shown, to match a stream
 	SaveDelay func(time.Duration) error
 	Muted     []string // event ids of matches without alerts
 	SaveMuted func(ids []string) error
@@ -27,16 +27,6 @@ type AlertSettings struct {
 
 // mutedKept is how many muted matches are remembered; older ones are over.
 const mutedKept = 20
-
-// alertDelays is what `d` steps through.
-var alertDelays = []time.Duration{0, 15 * time.Second, 30 * time.Second, 45 * time.Second, time.Minute,
-	90 * time.Second, 2 * time.Minute, 3 * time.Minute}
-
-// alertsMsg is alerts for one match that are due to be shown.
-type alertsMsg struct {
-	matchID string
-	alerts  []alert
-}
 
 // alert is a notification about the team's own match.
 type alert struct{ title, body string }
@@ -167,6 +157,12 @@ func notifyDesktop(a alert) {
 	_ = exec.Command("notify-send", "--app-name=team-ticker-view", "--", a.title, a.body).Run()
 }
 
+// alertsMsg is alerts about one match.
+type alertsMsg struct {
+	matchID string
+	alerts  []alert
+}
+
 // showAlerts shows alerts in the footer and as notifications, unless they or
 // the match's have been turned off.
 func (m *model) showAlerts(msg alertsMsg) tea.Cmd {
@@ -176,15 +172,6 @@ func (m *model) showAlerts(msg alertsMsg) tea.Cmd {
 	last := msg.alerts[len(msg.alerts)-1]
 	m.notice = last.title + " · " + last.body
 	return m.notifyCmd(msg.alerts)
-}
-
-// scheduleAlerts shows alerts once the chosen delay has passed. Whether
-// they're turned off is checked then.
-func (m *model) scheduleAlerts(msg alertsMsg) tea.Cmd {
-	if len(msg.alerts) == 0 || m.alertDelay <= 0 {
-		return m.showAlerts(msg)
-	}
-	return tea.Tick(m.alertDelay, func(time.Time) tea.Msg { return msg })
 }
 
 // lineupAlert announces the team's lineup for its next match, given the id
@@ -238,10 +225,7 @@ func (m *model) toggleAlerts() tea.Cmd {
 	if m.alertsOff {
 		m.notice = "match alerts off"
 	} else {
-		m.notice = "match alerts on (d sets a delay)"
-		if m.alertDelay > 0 {
-			m.notice = "match alerts on, " + delayText(m.alertDelay) + " late"
-		}
+		m.notice = "match alerts on"
 		cmd = m.notifyCmd([]alert{{"Match alerts on", "Lineups, kick-off, goals, red cards and full time"}})
 	}
 	if m.saveAlerts != nil {
@@ -252,44 +236,17 @@ func (m *model) toggleAlerts() tea.Cmd {
 	return cmd
 }
 
-func delayText(d time.Duration) string { return fmt.Sprintf("%ds", int(d.Seconds())) }
-
-// cycleDelay moves on to the next longer delay, or back to none, and saves it.
-func (m *model) cycleDelay() {
-	next := time.Duration(0)
-	for _, d := range alertDelays {
-		if d > m.alertDelay {
-			next = d
-			break
-		}
-	}
-	m.alertDelay = next
-	m.notice = "alerts as soon as they come in"
-	if next > 0 {
-		m.notice = "alerts held back " + delayText(next)
-	}
-	if m.alertsOff {
-		m.notice += ", but they're off"
-	}
-	if m.saveDelay != nil {
-		if err := m.saveDelay(next); err != nil {
-			m.notice += " (not saved: " + err.Error() + ")"
-		}
-	}
-}
-
 // muteTarget is the match that `m` applies to: the open or selected one, or
-// elsewhere the team's match that's on, else its next.
+// elsewhere teamMatch.
 func (m model) muteTarget() (ticker.LeagueMatch, bool) {
 	if m.doc == nil {
 		return ticker.LeagueMatch{}, false
 	}
 	switch {
 	case m.detail != nil:
-		if m.detail.match == nil {
-			return ticker.LeagueMatch{}, false
+		if m.detail.match != nil {
+			return *m.detail.match, true
 		}
-		return *m.detail.match, true
 	case m.tab == tabFixtures:
 		if own := ownMatches(m.doc); m.fixtureIndex < len(own) {
 			return asLeagueMatch(m.doc, own[m.fixtureIndex]), true
@@ -298,13 +255,24 @@ func (m model) muteTarget() (ticker.LeagueMatch, bool) {
 		if m.scoresIndex < len(m.doc.LeagueMatches) {
 			return m.doc.LeagueMatches[m.scoresIndex], true
 		}
-	case m.doc.Mode == "live" && m.doc.Live != nil:
-		l := m.doc.Live
-		return asLeagueMatch(m.doc, ticker.Match{EventID: l.EventID, Opponent: l.Opponent, HomeAway: l.HomeAway}), true
-	case len(m.doc.Fixtures) > 0:
-		return asLeagueMatch(m.doc, m.doc.Fixtures[0]), true
+	default:
+		return m.teamMatch()
 	}
 	return ticker.LeagueMatch{}, false
+}
+
+// teamMatch is the team's match that's on, else its next, if it can be muted.
+func (m model) teamMatch() (ticker.LeagueMatch, bool) {
+	if m.doc == nil {
+		return ticker.LeagueMatch{}, false
+	}
+	var match ticker.LeagueMatch
+	if l := m.doc.Live; m.doc.Mode == "live" && l != nil {
+		match = asLeagueMatch(m.doc, ticker.Match{EventID: l.EventID, Opponent: l.Opponent, HomeAway: l.HomeAway})
+	} else if len(m.doc.Fixtures) > 0 {
+		match = asLeagueMatch(m.doc, m.doc.Fixtures[0])
+	}
+	return match, canMute(match)
 }
 
 // canMute is whether there are alerts to come for a match.
@@ -325,8 +293,7 @@ func (m model) muteHint() string {
 }
 
 // toggleMute turns alerts for one match off or back on and saves the choice.
-func (m *model) toggleMute() {
-	match, ok := m.muteTarget()
+func (m *model) toggleMute(match ticker.LeagueMatch, ok bool) {
 	switch {
 	case !ok:
 		m.notice = "no match to mute"
@@ -341,7 +308,6 @@ func (m *model) toggleMute() {
 		m.notice = "can't mute this match yet"
 		return
 	}
-
 	name := match.Home + " v " + match.Away
 	// A new slice each time: models are copied, and would share this one.
 	muted := slices.DeleteFunc(slices.Clone(m.muted), func(id string) bool { return id == match.EventID })

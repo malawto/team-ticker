@@ -598,7 +598,7 @@ class PollIntervalTests(unittest.TestCase):
         self.assertLess(POLL_INTERVAL_MATCHDAY, POLL_INTERVAL_IDLE)
 
     def test_mode_lookup_matches_spec(self):
-        self.assertEqual(POLL_INTERVAL_BY_MODE["live"], 60)
+        self.assertEqual(POLL_INTERVAL_BY_MODE["live"], 15)
         self.assertEqual(POLL_INTERVAL_BY_MODE["matchday"], 300)
         self.assertEqual(POLL_INTERVAL_BY_MODE["idle"], 900)
 
@@ -1439,6 +1439,52 @@ class LiveLeagueMatchTests(unittest.TestCase):
         # A cup scoreboard has no place among the league's scores.
         self.assertEqual(run("eng.fa")[1]["77"], ("in", 1))
 
+    def test_own_match_every_cycle_and_others_every_minute(self):
+        clock = [0.0]
+        cache = ExtrasCache(clock=lambda: clock[0])
+        config = mock.Mock(team_id="364", league="eng.1", scoreboard_url="http://x/eng.1/scoreboard",
+                           standings_url="s", bbc_team_slug=None, local_tz=timezone.utc,
+                           ticker_json_path="unused")
+        own = {**_event("2026-12-26T15:00Z", EVERTON, LIVERPOOL, "in", (0, 1)), "id": "77"}
+        own["competitions"][0]["id"] = "77"
+        other = {**_event("2026-12-26T15:00Z", ARSENAL, MAN_CITY, "in", (0, 0)), "id": "78"}
+        fetched, down = [], [False]
+
+        def fetch(session, url, params=None):
+            params = params or {}
+            own_match = not params or params.get("event") == "77"
+            if url.endswith(("/summary", "/scoreboard")):
+                fetched.append(params.get("event") or params.get("dates") or "own")
+            if down[0] and own_match:
+                return None
+            if url.endswith("/summary"):
+                return _summary([_key_event("goal", "364", "Scorer", scoring=True)])
+            if url.endswith("/scoreboard"):
+                return {"events": [own, other]}
+            return None
+
+        def cycle(seconds):
+            clock[0] = float(seconds)
+            fetched.clear()
+            with mock.patch("poller.datetime", wraps=datetime) as wall:
+                wall.now.return_value = self.KICKOFF + timedelta(minutes=30, seconds=seconds)
+                document = run_once(mock.Mock(), config, cache)
+            return document, {key: fetched.count(key) for key in ("own", "77", "78", "20261226")}
+
+        with mock.patch("poller.fetch_json", side_effect=fetch), \
+                mock.patch("poller.fetch_headlines_xml", return_value=None), \
+                mock.patch("poller.write_ticker_json"):
+            cycle(0)
+            for seconds in (16, 32, 48):
+                self.assertEqual(cycle(seconds)[1], {"own": 1, "77": 1, "78": 0, "20261226": 0})
+            self.assertEqual(cycle(64)[1], {"own": 1, "77": 1, "78": 1, "20261226": 1})
+            # A failed fetch doesn't drop the match, but an outage does.
+            down[0] = True
+            document, _ = cycle(80)
+            self.assertEqual(document["mode"], "live")
+            self.assertEqual(len(document["match_reports"]["77"]["events"]), 1)
+            self.assertEqual(cycle(300)[0]["mode"], "idle")
+
     def test_next_interval(self):
         def interval(minutes, state="pre", mode="idle", fixtures=()):
             return next_interval(
@@ -1452,7 +1498,9 @@ class LiveLeagueMatchTests(unittest.TestCase):
         self.assertEqual(interval(45), 900)  # not happening
         self.assertEqual(interval(45, "in"), 60)
         self.assertEqual(interval(120, "post"), 900)
-        self.assertEqual(interval(-60, mode="live"), 60)
+        self.assertEqual(interval(-60, mode="live"), 15)
+        self.assertEqual(interval(45, "in", mode="live"), 15)
+        self.assertEqual(interval(120, "in", mode="matchday"), 60)  # own match over
         def before_own(until, **report):
             kickoff = self.KICKOFF + timedelta(minutes=until)
             return next_interval(

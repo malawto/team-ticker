@@ -84,7 +84,7 @@ func TestApp_ToggleAlerts(t *testing.T) {
 	m.notify = func(a alert) { sent = append(sent, a) }
 	m.saveAlerts = func(on bool) error { saved = append(saved, on); return nil }
 
-	m = send(m, key("a"))
+	m = send(m, key("a"), key("enter"))
 	if !m.alertsOff || !strings.Contains(m.View(), "match alerts off") {
 		t.Errorf("alerts still on:\n%s", ansi.Strip(m.View()))
 	}
@@ -92,14 +92,14 @@ func TestApp_ToggleAlerts(t *testing.T) {
 	if next, cmd := m.Update(docMsg{doc: liveDoc(1, 0)}); cmd != nil || len(sent) != 0 || next.(model).notice != "match alerts off" {
 		t.Errorf("alerted while off: %v", sent)
 	}
-	next, cmd := m.Update(key("a"))
+	next, cmd := m.Update(key("enter"))
 	cmd()
 	if next.(model).alertsOff || len(sent) != 1 || !slices.Equal(saved, []bool{false, true}) {
 		t.Errorf("turning on: sent %v, saved %v", sent, saved)
 	}
 
 	m.saveAlerts = func(bool) error { return errors.New("disk full") }
-	if m = send(m, key("a")); !strings.Contains(m.notice, "disk full") {
+	if m = send(m, key("enter")); !strings.Contains(m.notice, "disk full") {
 		t.Errorf("notice %q hides the failed save", m.notice)
 	}
 }
@@ -181,7 +181,7 @@ func TestApp_MuteSelectedMatch(t *testing.T) {
 			t.Errorf("%v: muted %q, notice %q", keys, n.muted, n.notice)
 		}
 	}
-	if send(m, key("a"), key("m")).notice != "unmuted Liverpool v Everton, but all alerts are off" {
+	if send(m, key("a"), key("enter"), key("esc"), key("m")).notice != "unmuted Liverpool v Everton, but all alerts are off" {
 		t.Error("unmuting with all alerts off doesn't say so")
 	}
 }

@@ -17,9 +17,9 @@ import (
 // refreshEvery matches the backend's fastest poll interval (live mode).
 const refreshEvery = time.Minute
 
-// refreshLive is used while a match is on, so an update shows up at most
-// half a minute after the backend has it.
-const refreshLive = 30 * time.Second
+// refreshLive is used while a match is on, so an update shows up within
+// seconds of the backend having it, or of the chosen delay.
+const refreshLive = 10 * time.Second
 
 const (
 	tabOverview = iota
@@ -56,7 +56,7 @@ type model struct {
 	alertsOff  bool
 	saveAlerts func(on bool) error
 	notify     func(alert)
-	alertDelay time.Duration
+	delay      time.Duration // how far behind to keep everything shown
 	saveDelay  func(time.Duration) error
 	muted      []string // event ids of matches without alerts, oldest choice first
 	saveMuted  func(ids []string) error
@@ -65,6 +65,7 @@ type model struct {
 	lastMatch ownMatch
 	// lineupSeen is the match whose lineup was last seen announced.
 	lineupSeen string
+	held       []heldDoc // data the delay is holding back, oldest first
 
 	fetch func() (*ticker.Document, error)
 	open  func(url string) error
@@ -87,13 +88,14 @@ type model struct {
 
 	detail       *detailView // open page over the current tab, if any
 	detailOffset int
+	panel        *panel // the alerts and delay panel, over everything, if open
 }
 
 // Run starts the interactive UI and blocks until the user quits. version is
 // shown in the bottom right corner.
 func Run(version string, fetch func() (*ticker.Document, error), alerts AlertSettings) error {
 	m := model{version: version, alertsOff: !alerts.On, saveAlerts: alerts.SaveOn, muted: alerts.Muted, saveMuted: alerts.SaveMuted,
-		alertDelay: alerts.Delay, saveDelay: alerts.SaveDelay,
+		delay: alerts.Delay, saveDelay: alerts.SaveDelay,
 		notify: notifyDesktop, fetch: fetch, open: openInBrowser, fetching: true}
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err
@@ -115,8 +117,12 @@ func (m model) tick() tea.Cmd {
 }
 
 func (m model) refreshInterval() time.Duration {
-	if m.doc != nil && (m.doc.Mode == "live" ||
-		slices.ContainsFunc(m.doc.LeagueMatches, func(x ticker.LeagueMatch) bool { return x.State == "in" })) {
+	doc := m.doc
+	if len(m.held) > 0 {
+		doc = m.held[len(m.held)-1].doc
+	}
+	if doc != nil && (doc.Mode == "live" ||
+		slices.ContainsFunc(doc.LeagueMatches, func(x ticker.LeagueMatch) bool { return x.State == "in" })) {
 		return refreshLive
 	}
 	return refreshEvery
@@ -148,25 +154,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.fetching = false
 		m.err = msg.err
 		if msg.err == nil {
-			match := ownMatchIn(msg.doc)
-			news := alertsMsg{matchID: match.id}
-			lineup, seen := lineupAlert(msg.doc, m.lineupSeen)
-			m.lineupSeen = seen
-			if m.doc != nil { // on starting up, nothing is news yet
-				news.alerts = matchAlerts(m.lastMatch, match, msg.doc.Team)
-			} else {
-				lineup.alerts = nil
-			}
-			if match.state != "" {
-				m.lastMatch = match
-			}
-			m = m.withDoc(msg.doc)
-			// A lineup gives nothing away, so it isn't held back.
-			cmd := tea.Batch(m.showAlerts(lineup), m.scheduleAlerts(news))
+			cmd := m.hold(msg.doc, time.Now())
 			return m.clamped(), cmd
 		}
-	case alertsMsg:
-		cmd := m.showAlerts(msg)
+	case releaseMsg:
+		cmd := m.release(time.Now())
 		return m.clamped(), cmd
 	case openedMsg:
 		if msg.err != nil {
@@ -176,6 +168,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 	}
 	return m.clamped(), nil
+}
+
+// show puts new data on screen and sends the alerts it brings.
+func (m *model) show(doc *ticker.Document) tea.Cmd {
+	match := ownMatchIn(doc)
+	news := alertsMsg{matchID: match.id}
+	lineup, seen := lineupAlert(doc, m.lineupSeen)
+	m.lineupSeen = seen
+	if m.doc != nil { // on starting up, nothing is news yet
+		news.alerts = matchAlerts(m.lastMatch, match, doc.Team)
+	} else {
+		lineup.alerts = nil
+	}
+	if match.state != "" {
+		m.lastMatch = match
+	}
+	*m = m.withDoc(doc)
+	return tea.Batch(m.showAlerts(lineup), m.showAlerts(news))
 }
 
 // withDoc swaps in fresh data, keeping the same story selected even if newer
@@ -251,6 +261,9 @@ func (m *model) selectStory(story ticker.NewsItem) {
 
 func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	m.notice = ""
+	if m.panel != nil {
+		return m.handlePanelKey(msg.String())
+	}
 	page := max(1, m.bodyHeight()-1)
 	switch key := msg.String(); key {
 	case "q", "ctrl+c":
@@ -286,11 +299,17 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.selectStory(selected)
 		}
 	case "a":
-		return m, m.toggleAlerts()
+		m.panel = &panel{row: panelAlerts}
 	case "d":
-		m.cycleDelay()
+		m.panel = &panel{row: panelDelay}
+	case "+", "=":
+		cmd := m.setDelay(m.delay + time.Second)
+		return m.clamped(), cmd
+	case "-":
+		cmd := m.setDelay(m.delay - time.Second)
+		return m.clamped(), cmd
 	case "m":
-		m.toggleMute()
+		m.toggleMute(m.muteTarget())
 	case "s":
 		if m.tab == tabTeamStats || (m.detail != nil && m.detail.teamID != "") {
 			m.playerSort = (m.playerSort + 1) % len(playerSorts)
@@ -462,7 +481,9 @@ func (m model) View() string {
 	switch {
 	case m.doc != nil:
 		header = banner(m.doc)
-		if m.detail != nil {
+		if m.panel != nil {
+			body = m.panelLines()
+		} else if m.detail != nil {
 			body = m.detailLines()
 			body = body[min(m.detailOffset, len(body)):]
 		} else if m.tab == tabNews {
@@ -473,6 +494,10 @@ func (m model) View() string {
 			body = m.tabLines(time.Now())
 			body = body[min(m.offsets[m.tab], len(body)):]
 		}
+	case m.panel != nil:
+		body = m.panelLines()
+	case len(m.held) > 0:
+		body = wrap("A match is on. Its score will show once it's "+delayText(m.delay)+" old, the delay you set; press a to change it.", m.width)
 	case m.err != nil:
 		body = append(wrap(m.err.Error(), m.width), "", dimStyle.Render("Retrying every minute; press r to retry now."))
 	default:
@@ -484,7 +509,7 @@ func (m model) View() string {
 		body = append(body, "")
 	}
 
-	lines := append([]string{header, m.tabBar(), ""}, body...)
+	lines := append([]string{m.headerLine(header), m.tabBar(), ""}, body...)
 	lines = append(lines, m.footerLine())
 	return strings.Join(fit(lines, m.width), "\n")
 }
@@ -510,15 +535,8 @@ func (m model) tabBar() string {
 }
 
 func (m model) footerLine() string {
-	alerts := "a alerts off"
-	if m.alertsOff {
-		alerts = "a alerts on"
-	}
 	mute := m.muteHint()
-	if m.alertDelay > 0 && !m.alertsOff {
-		alerts += " · d delay " + delayText(m.alertDelay)
-	}
-	keys := "tab switch · ↑↓ scroll · " + alerts + " · " + mute + "r refresh · q quit"
+	keys := "tab switch · ↑↓ scroll · a alerts and delay · " + mute + "r refresh · q quit"
 	if m.doc != nil && m.tab == tabOverview {
 		if _, ok := overviewMatch(m.doc); ok {
 			keys = "enter match · " + keys
@@ -543,6 +561,10 @@ func (m model) footerLine() string {
 		if m.teamNewsOnly {
 			keys = "↑↓ select · enter open · t all news · r refresh · q quit"
 		}
+	}
+
+	if m.panel != nil {
+		keys = "↑↓ select · ←→ delay · enter change · esc close"
 	}
 
 	var status string
