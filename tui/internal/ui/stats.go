@@ -73,7 +73,7 @@ func seasonBlock(d *ticker.Document, groups []ticker.StatGroup, width int) []str
 		lines = statGroupLines(d, groups, width)
 	}
 	if len(lines) > 0 && len(d.Teams) > 1 {
-		note := "Rank is per game or by percentage, 1st being best (most, for saves, interceptions and clearances); = is a tie."
+		note := "Rank is by total or percentage, 1st being best (most, for saves, interceptions and clearances); = is a tie. League averages and colours are per game."
 		lines = append(lines, "")
 		for _, l := range wrap(note, width) {
 			lines = append(lines, dimStyle.Render(l))
@@ -153,17 +153,20 @@ func perGameText(s ticker.StatRow) string {
 	return padLeft(s.PerGame, statPerGameWidth)
 }
 
-// rankText is where a figure stands among the league's clubs, e.g. "3rd",
+// rankText is where a figure's total (or percentage) stands among the
+// league's clubs, e.g. "3rd",
 // or "=3rd" when level with another. Where neither direction is better, the
 // highest ranks first. It's "" when the figure can't be compared.
 func rankText(teams map[string]ticker.TeamPage, title string, s ticker.StatRow) string {
 	var numbers []float64
 	for _, t := range teams {
-		if other, ok := findStat(t.SeasonStats, title, s.Label); ok && other.Number != nil {
-			numbers = append(numbers, *other.Number)
+		if other, ok := findStat(t.SeasonStats, title, s.Label); ok {
+			if n := totalOf(other); n != nil {
+				numbers = append(numbers, *n)
+			}
 		}
 	}
-	return rankAmong(numbers, s.Number, s.Better)
+	return rankAmong(numbers, totalOf(s), s.Better)
 }
 
 // rankAmong is rankText for one of the clubs' numbers.

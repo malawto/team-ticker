@@ -543,6 +543,14 @@ func TestApp_LeagueStatsByTotalOrPerGame(t *testing.T) {
 			}
 		}
 	}
+	// Club pages and Team Stats rank by total too.
+	for id, want := range map[string]string{"364": "1st", "101": "2nd"} {
+		for _, line := range teamPageLines(doc, id, 100, 0) {
+			if line = ansi.Strip(line); strings.HasPrefix(line, "Shots ") && !strings.Contains(line, want) {
+				t.Errorf("club %s: want %s in %q", id, want, line)
+			}
+		}
+	}
 	m = send(m, key("s"))
 	expect("players are ranked by total only")
 	m = send(m, key("j"))
