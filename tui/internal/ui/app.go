@@ -90,6 +90,8 @@ type model struct {
 	detail       *detailView // open page over the current tab, if any
 	detailOffset int
 	panel        *panel // the alerts and delay panel, over everything, if open
+	help         bool   // whether the help page is over the current tab
+	helpOffset   int
 }
 
 // Run starts the interactive UI and blocks until the user quits. version is
@@ -265,6 +267,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.panel != nil {
 		return m.handlePanelKey(msg.String())
 	}
+	if m.help && m.handleHelpKey(msg) {
+		return m, nil
+	}
 	page := max(1, m.bodyHeight()-1)
 	switch key := msg.String(); key {
 	case "q", "ctrl+c":
@@ -299,6 +304,8 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.newsIndex = 0
 			m.selectStory(selected)
 		}
+	case "?":
+		m.help, m.helpOffset = true, 0
 	case "a":
 		m.panel = &panel{row: panelAlerts}
 	case "d":
@@ -481,9 +488,14 @@ func (m model) View() string {
 
 	header := bannerStyle.Foreground(idleColor).Render("TEAM TICKER")
 	var body []string
-	switch {
-	case m.doc != nil:
+	if m.doc != nil {
 		header = banner(m.doc)
+	}
+	switch {
+	case m.help && m.panel == nil:
+		m.scrollHelp(0) // the window may have changed size
+		body = m.helpLines()[m.helpOffset:]
+	case m.doc != nil:
 		if m.panel != nil {
 			body = m.panelLines()
 		} else if m.detail != nil {
@@ -566,6 +578,9 @@ func (m model) footerLine() string {
 		}
 	}
 
+	if m.help {
+		keys = "esc close · ↑↓ scroll · q quit"
+	}
 	if m.panel != nil {
 		keys = "↑↓ select · ←→ delay · enter change · esc close"
 	}

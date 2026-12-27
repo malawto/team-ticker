@@ -773,15 +773,60 @@ func TestApp_MatchesPlayed(t *testing.T) {
 	doc.Teams["364"] = page
 	m = send(m, docMsg{doc: doc})
 	view = strings.Join(strings.Fields(ansi.Strip(m.View())), " ")
-	for _, want := range []string{"Liverpool 16 23 1.4", "ESPN hasn't added 1 club's latest match"} {
+	for _, want := range []string{"Liverpool 16 23 1.4", "Feed hasn't added 1 club's latest match"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("league stats lack %q:\n%s", want, view)
 		}
 	}
 	m = send(m, key("6"))
-	for _, want := range []string{"only · 16 of 17 matches", "ESPN hasn't added the latest match to these stats yet."} {
+	for _, want := range []string{"only · 16 of 17 matches", "Feed hasn't added the latest match to these stats yet."} {
 		if view := ansi.Strip(m.View()); !strings.Contains(view, want) {
 			t.Errorf("team stats lack %q:\n%s", want, view)
 		}
+	}
+}
+
+func TestApp_Help(t *testing.T) {
+	m := loaded(80, 24)
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "? help") {
+		t.Errorf("no hint:\n%s", view)
+	}
+	m = send(m, key("6"), key("?"))
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Keys") || !strings.Contains(view, "esc close") {
+		t.Errorf("help:\n%s", view)
+	}
+	page := ansi.Strip(strings.Join(m.helpLines(), "\n"))
+	for _, want := range []string{"Foul differential", "Expected goals", "About", "ESPN", "BBC Sport", "Unofficial", "Liverpool · English Premier League"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("help lacks %q:\n%s", want, page)
+		}
+	}
+	m = send(m, key("G"))
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Unofficial") {
+		t.Errorf("end of help:\n%s", view)
+	}
+	// Making the window taller can't leave it scrolled past the end.
+	if view := ansi.Strip(send(m, tea.WindowSizeMsg{Width: 80, Height: 200}).View()); !strings.Contains(view, "Keys") {
+		t.Errorf("taller window:\n%s", view)
+	}
+	// Keys for the tab beneath do nothing, and closing goes back to it.
+	sorted := m.playerSort
+	if m = send(m, key("s"), key("?")); m.help || m.tab != tabTeamStats || m.playerSort != sorted {
+		t.Errorf("closed: help %v, tab %d, sort %d", m.help, m.tab, m.playerSort)
+	}
+	if m = send(m, key("?"), key("2")); m.help || m.tab != tabTable {
+		t.Errorf("after 2: help %v, tab %d", m.help, m.tab)
+	}
+	if m = send(m, key("?"), key("a")); m.help || m.panel == nil {
+		t.Errorf("after a: help %v, panel %v", m.help, m.panel)
+	}
+	for _, line := range strings.Split(send(loaded(50, 20), key("?")).View(), "\n") {
+		if ansi.StringWidth(line) > 50 {
+			t.Errorf("too wide: %q", ansi.Strip(line))
+		}
+	}
+	// It works before there's any data.
+	if view := ansi.Strip(send(model{}, tea.WindowSizeMsg{Width: 80, Height: 24}, key("?")).View()); !strings.Contains(view, "Keys") {
+		t.Errorf("without data:\n%s", view)
 	}
 }

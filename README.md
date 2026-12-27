@@ -311,6 +311,9 @@ Keys: `1`–`7` or `tab` to switch, `↑`/`↓` (or `j`/`k`), `PgUp`/`PgDn` and
 story in your browser and `t` toggles team news only. The version is in the
 bottom right corner when the window has room for it.
 
+`?` opens a help page: the keys, what the stats, ranks and colours mean, and an
+about section with where the data comes from and how often it's checked.
+
 While it's open, the TUI rings the terminal bell and sends a desktop
 notification (`notify-send` on Linux) for your team's lineup, kick-offs, goals, red
 cards and full time, in any competition.

@@ -217,7 +217,7 @@ func (m model) headerLine(banner string) string {
 	if m.alertsOff {
 		alerts = "alerts off"
 	}
-	for _, status := range []string{alerts + delay + " · a to change", alerts + delay} {
+	for _, status := range []string{alerts + delay + " · a to change · ? help", alerts + delay + " · ? help", alerts + delay} {
 		if gap := m.width - ansi.StringWidth(banner) - ansi.StringWidth(status); gap >= 2 {
 			style := dimStyle
 			if m.delay > 0 || alerts != "alerts on" {
