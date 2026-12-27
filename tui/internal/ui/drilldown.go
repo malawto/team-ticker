@@ -61,7 +61,7 @@ func teamPageLines(d *ticker.Document, teamID string, width, sortBy int) []strin
 	only := leagueOnly(d)
 	return joinSections(
 		section(page.Name, top),
-		section("Season · "+only, seasonBlock(d, page.SeasonStats, width)),
+		section("Season · "+only+playedText(d, teamID), seasonBlock(d, page.SeasonStats, width)),
 		section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(page.Players, width, sortBy)),
 	)
 }

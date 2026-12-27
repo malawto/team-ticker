@@ -36,7 +36,7 @@ func Render(doc *ticker.Document) string {
 	now := time.Now()
 	sections := [][]string{
 		{banner(doc)},
-		hero(doc, now),
+		hero(doc, now, pageWidth),
 		section(tableTitle(doc, "Table"), tableLines(doc.Table(), pageWidth, -1)),
 		section("Fixtures", fixtureLines(limit(doc.Fixtures, 5), pageWidth, nil)),
 		section("Results", resultLines(limit(doc.Results, 5), pageWidth)),

@@ -35,11 +35,16 @@ func deref(n *int) int {
 
 // statsLines is the team stats tab: season numbers and the squad.
 func statsLines(d *ticker.Document, width, sortBy int) []string {
-	only := leagueOnly(d)
-	title := "Season · " + only
+	only, name, own := leagueOnly(d), "Season", ""
 	if d.Team != "" {
-		title = d.Team + " season · " + only
+		name = d.Team + " season"
 	}
+	for _, r := range d.Standings {
+		if r.IsTeam {
+			own = r.TeamID
+		}
+	}
+	title := name + " · " + only + playedText(d, own)
 	season := seasonBlock(d, d.SeasonStats, width)
 
 	return joinSections(
@@ -55,6 +60,18 @@ func leagueOnly(d *ticker.Document) string {
 		return d.League + " only"
 	}
 	return "league only"
+}
+
+// playedText adds a club's matches played to a season heading, if known.
+func playedText(d *ticker.Document, teamID string) string {
+	row, ok := standingFor(d, teamID)
+	switch {
+	case !ok:
+		return ""
+	case row.Played == 1:
+		return " · 1 match played"
+	}
+	return fmt.Sprintf(" · %d matches played", row.Played)
 }
 
 // seasonBlock lays out season stat groups, in two columns when there's room.

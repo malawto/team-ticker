@@ -703,3 +703,64 @@ func TestApp_FooterShowsVersion(t *testing.T) {
 		t.Errorf("version squeezed in:\n%s", view)
 	}
 }
+
+func TestApp_OverviewShowsTheFullMatchStats(t *testing.T) {
+	doc := testDoc()
+	doc.Mode = "matchday"
+	doc.Matchday = &ticker.Matchday{EventID: "50", Opponent: "Hull City", HomeAway: "away",
+		FinalScore: &ticker.Score{Team: intPtr(1), Opponent: intPtr(1)},
+		Stats:      []ticker.MatchStat{{Label: "On target", Team: "7", Opponent: "3"}}}
+	report := ticker.MatchReport{HomeAbbreviation: "HUL", AwayAbbreviation: "LIV", Stats: []ticker.ReportStat{
+		{Label: "Shots", Home: "11", Away: "21", Ahead: "away"},
+		{Label: "Clearances", Home: "35", Away: "27"},
+		{Label: "Tackles won", Home: "10/20 (50%)", Away: "8/11 (73%)", Ahead: "away"},
+	}}
+	doc.MatchReports = map[string]ticker.MatchReport{"50": report}
+	overview := func(width int) string {
+		view := ansi.Strip(send(model{}, tea.WindowSizeMsg{Width: width, Height: 60}, docMsg{doc: doc}).View())
+		lines := strings.Split(view, "\n")
+		for i, line := range lines {
+			lines[i] = strings.Join(strings.Fields(line), " ")
+		}
+		return strings.Join(lines, "\n")
+	}
+	// The team's own figures come first, though it was away.
+	for width, wants := range map[int][]string{
+		120: {"LIV HUL LIV HUL", "Shots 21 11 Tackles won 8/11 (73%) 10/20 (50%)", "Clearances 27 35"},
+		106: {"\nLIV HUL\n", "\nShots 21 11\n", "\nTackles won 8/11 (73%) 10/20 (50%)\n"},
+	} {
+		view := overview(width)
+		for _, want := range wants {
+			if !strings.Contains(view, want) {
+				t.Errorf("width %d lacks %q:\n%s", width, want, view)
+			}
+		}
+	}
+	if report.Stats[0].Home != "11" {
+		t.Error("the report itself was changed")
+	}
+	doc.MatchReports = nil // not there yet
+	if view := overview(120); !strings.Contains(view, "7 On target 3") {
+		t.Errorf("without a report:\n%s", view)
+	}
+}
+
+func TestApp_MatchesPlayed(t *testing.T) {
+	doc := testDoc()
+	doc.Standings[3].Played = 17
+	doc.LiveTable = nil
+	m := send(loaded(100, 50), docMsg{doc: doc}, key("6"))
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Liverpool season · English Premier League only · 17 matches played") {
+		t.Errorf("team stats:\n%s", view)
+	}
+	if page := ansi.Strip(strings.Join(teamPageLines(doc, "101", 100, 0), "\n")); !strings.Contains(page, "only · 16 matches played") {
+		t.Errorf("club page:\n%s", page)
+	}
+	m = send(m, key("7"), key("j"), key("j"))
+	view := strings.Join(strings.Fields(ansi.Strip(m.View())), " ")
+	for _, want := range []string{"Team Pl Total Per game", "Liverpool 17 23 1.4", "Team 1 16 30 1.9"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("league stats lack %q:\n%s", want, view)
+		}
+	}
+}
