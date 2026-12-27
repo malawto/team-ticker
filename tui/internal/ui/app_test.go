@@ -763,4 +763,25 @@ func TestApp_MatchesPlayed(t *testing.T) {
 			t.Errorf("league stats lack %q:\n%s", want, view)
 		}
 	}
+	if strings.Contains(view, "hasn't added") {
+		t.Errorf("nothing is missing:\n%s", view)
+	}
+
+	// ESPN's stats can lack a match that the table has.
+	page := doc.Teams["364"]
+	page.StatsPlayed = 16
+	doc.Teams["364"] = page
+	m = send(m, docMsg{doc: doc})
+	view = strings.Join(strings.Fields(ansi.Strip(m.View())), " ")
+	for _, want := range []string{"Liverpool 16 23 1.4", "ESPN hasn't added 1 club's latest match"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("league stats lack %q:\n%s", want, view)
+		}
+	}
+	m = send(m, key("6"))
+	for _, want := range []string{"only · 16 of 17 matches", "ESPN hasn't added the latest match to these stats yet."} {
+		if view := ansi.Strip(m.View()); !strings.Contains(view, want) {
+			t.Errorf("team stats lack %q:\n%s", want, view)
+		}
+	}
 }

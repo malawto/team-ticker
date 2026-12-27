@@ -1070,6 +1070,24 @@ class TeamPagesTests(unittest.TestCase):
         self.assertEqual(rows["Fouls committed"]["per_game"], "12.0")
         self.assertEqual(rows["Fouls committed"]["better"], "low")
 
+    def test_stats_behind_the_standings(self):
+        # ESPN's stats still lack the latest match, which the table has.
+        season = {"splits": {"categories": _stats(
+            appearances=16, foulsCommitted=218, avgExpectedGoals=1.755)}}
+        standings = {"children": [{"standings": {"entries": [{
+            "team": {"id": "364", "displayName": "Liverpool"},
+            "stats": [{"name": "gamesPlayed", "value": 17}]}]}}]}
+        sections = build_sections(
+            {"standings": standings, "season_stats": season, "team_stats": {"364": season}},
+            "364", NOW)
+        self.assertEqual(sections["standings"][0]["played"], 17)
+        self.assertEqual(sections["teams"]["364"]["stats_played"], 16)
+        for groups in (sections["season_stats"], sections["league_averages"],
+                       sections["teams"]["364"]["season_stats"]):
+            rows = {r["label"]: r for g in groups for r in g["stats"]}
+            self.assertEqual(rows["Fouls committed"]["per_game"], "13.6")
+            self.assertEqual(rows["Expected goals"]["value"], "28.1")
+
     def test_no_data(self):
         self.assertEqual(team_pages([], {}, {}, "364", []), ({}, []))
 

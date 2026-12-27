@@ -179,7 +179,10 @@ type TeamPage struct {
 	Name         string      `json:"name"`
 	Abbreviation string      `json:"abbreviation"`
 	SeasonStats  []StatGroup `json:"season_stats"`
-	Players      []Player    `json:"players"`
+	// StatsPlayed is how many matches SeasonStats covers, which can be fewer
+	// than the table has; 0 if unknown.
+	StatsPlayed int      `json:"stats_played"`
+	Players     []Player `json:"players"`
 }
 
 // Player is one squad member's league statistics this season. Position is

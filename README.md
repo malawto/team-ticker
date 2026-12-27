@@ -227,7 +227,7 @@ if its source is unavailable. `idle` also carries `table`, `full_table` and
   ],
   "teams": {
     "359": { "name": "Arsenal", "abbreviation": "ARS",
-             "season_stats": [ ... ], "players": [ ... ] }
+             "season_stats": [ ... ], "stats_played": 16, "players": [ ... ] }
   },
   "league_averages": [ ... ],
   "leaders": {
@@ -247,7 +247,9 @@ if its source is unavailable. `idle` also carries `table`, `full_table` and
 figure or percentage that's comparable between teams, and `better` says
 whether `"high"` or `"low"` is better (`null` when neither). `teams` has
 every league club's season stats and squad by ESPN team id (only the
-configured team's squad has minutes); `league_averages` averages the
+configured team's squad has minutes). `stats_played` is how many matches those
+stats cover: ESPN adds a match to them many hours after the table, and
+per-game figures are worked out from it. `league_averages` averages the
 clubs' season stats. `live_table` is `standings` with the
 scores of matches in progress added, and `change` (places gained, or lost if
 negative) and `playing` in each row; it's empty when there's nothing to add.
