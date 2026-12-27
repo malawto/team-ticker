@@ -796,7 +796,7 @@ func TestApp_Help(t *testing.T) {
 		t.Errorf("help:\n%s", view)
 	}
 	page := ansi.Strip(strings.Join(m.helpLines(), "\n"))
-	for _, want := range []string{"Foul differential", "Expected goals", "About", "ESPN", "BBC Sport", "Unofficial", "Liverpool · English Premier League"} {
+	for _, want := range []string{"Foul differential", "Expected goals", "About", "TEAM_ID and LEAGUE", "ESPN", "BBC Sport", "Unofficial", "Liverpool · English Premier League"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("help lacks %q:\n%s", want, page)
 		}

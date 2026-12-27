@@ -6,12 +6,12 @@ that displays it.
 
 No team or league is hardcoded — the reference/default instance is
 Liverpool FC / the English Premier League, but any team ESPN tracks works
-by changing two environment variables.
+by changing two settings: see [Choosing your team](#choosing-your-team).
 
 ## Architecture
 
 ```
-poller.py (Docker container, polls every 60s-15m)
+poller.py (Docker container, polls every 15s-15m)
     -> writes ticker.json to a bind-mounted volume
         -> nginx serves it directly as a static file
             -> tui/'s team-ticker-view fetches it over HTTP every minute
@@ -32,14 +32,63 @@ backend/     Docker container + poller.py — fetches data, writes ticker.json
 tui/         Go terminal client — interactive UI, or a one-page printout
 ```
 
+## Choosing your team
+
+The team is set in the backend; the terminal client shows whichever team its
+backend follows.
+
+1. Find your league's code. Some common ones:
+
+   | League | Code | League | Code |
+   |---|---|---|---|
+   | English Premier League | `eng.1` | German Bundesliga | `ger.1` |
+   | English Championship | `eng.2` | Italian Serie A | `ita.1` |
+   | English Women's Super League | `eng.w.1` | French Ligue 1 | `fra.1` |
+   | Scottish Premiership | `sco.1` | MLS | `usa.1` |
+   | Spanish LALIGA | `esp.1` | NWSL | `usa.nwsl` |
+
+2. Find your team's id. This lists every team in a league; change `eng.1` to
+   your league's code:
+
+   ```sh
+   curl -s https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/teams |
+     python3 -c 'import json, sys
+   for t in json.load(sys.stdin)["sports"][0]["leagues"][0]["teams"]:
+       print(t["team"]["id"], t["team"]["displayName"])'
+   ```
+
+3. Put both in `backend/.env` (copy it from `backend/.env.example` if you don't
+   have one). For Arsenal:
+
+   ```sh
+   TEAM_ID=359
+   LEAGUE=eng.1
+   LOCAL_TZ=Europe/London   # your timezone, for which matches are "today"
+   BBC_TEAM_SLUG=arsenal    # optional: adds the team's BBC Sport news
+   ```
+
+   `BBC_TEAM_SLUG` is the end of the team's address on BBC Sport, e.g.
+   `https://www.bbc.co.uk/sport/football/teams/arsenal`.
+
+4. Start the backend, or apply the change to a running one, from `backend/`:
+
+   ```sh
+   docker compose up -d --build
+   ```
+
+   Add `-f docker-compose.prod.yml` after `docker compose` if that's how you run
+   it. `docker compose restart` isn't enough, as it doesn't reread `.env`.
+
+The client shows the new team the next time it refreshes.
+
 ## Configuration reference
 
 Set via `backend/.env` (copy from `backend/.env.example`):
 
 | Variable | Required | Default | Notes |
 |---|---|---|---|
-| `TEAM_ID` | No | `364` (Liverpool FC) | ESPN's numeric team id. Find it by opening `https://site.api.espn.com/apis/site/v2/sports/soccer/<LEAGUE>/scoreboard` and reading a competitor's `team.id`. |
-| `LEAGUE` | No | `eng.1` | ESPN's league slug. |
+| `TEAM_ID` | No | `364` (Liverpool FC) | ESPN's numeric team id. See [Choosing your team](#choosing-your-team). |
+| `LEAGUE` | No | `eng.1` | ESPN's league code. See [Choosing your team](#choosing-your-team). |
 | `LOCAL_TZ` | No | `UTC` | IANA timezone name (e.g. `America/New_York`) `matchday` is judged against — a fixture is `matchday` when its kickoff falls on today's calendar date *in this timezone*, not UTC's. |
 | `BBC_TEAM_SLUG` | No | `liverpool` if `TEAM_ID` is `364`, else unset | Your team's slug in BBC Sport URLs (`.../football/teams/<slug>`). Adds its BBC team feed to the news. |
 | `PUID` / `PGID` | No | `1000` / `1000` | UID/GID the container runs as — must match the host user that owns the bind-mounted `data/` directory. Check with `id <your-user>`. |
