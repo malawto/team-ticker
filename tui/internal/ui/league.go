@@ -41,6 +41,7 @@ func leagueCategories(d *ticker.Document) []leagueCategory {
 
 const (
 	categoryListWidth = 23
+	playedWidth       = 4 // the ranking's matches played column
 	// leagueSideBySide is the narrowest window with room for the category
 	// list beside the ranking; below it only the ranking is shown.
 	leagueSideBySide = 72
@@ -128,7 +129,7 @@ func rankingLines(d *ticker.Document, c leagueCategory, width int, perGame bool)
 	if len(entries) > 0 && entries[0].stat.Better == "low" {
 		order = "lowest first"
 	}
-	nameWidth := min(26, max(3, width-statRankWidth-2-statValueWidth-statPerGameWidth))
+	nameWidth := min(26, max(3, width-statRankWidth-2-playedWidth-statValueWidth-statPerGameWidth))
 	sorted, total, rate := "Ranked by percentage", dimStyle, dimStyle
 	switch {
 	case !hasPerGame(d, c):
@@ -141,14 +142,19 @@ func rankingLines(d *ticker.Document, c leagueCategory, width int, perGame bool)
 		headingStyle.Render(c.label) + dimStyle.Render(" · "+order),
 		dimStyle.Render(sorted),
 		// Only the labels are styled, so the underline doesn't run into the padding.
-		dimStyle.Render(padLeft("Rank", statRankWidth)+"  "+padRight("Team", nameWidth)+padLeft("", statValueWidth-len("Total"))) +
+		dimStyle.Render(padLeft("Rank", statRankWidth)+"  "+padRight("Team", nameWidth)+padLeft("Pl", playedWidth)+padLeft("", statValueWidth-len("Total"))) +
 			total.Render("Total") + padLeft("", statPerGameWidth-len("Per game")) + rate.Render("Per game"),
 	}
 	for _, e := range entries {
+		row, ok := standingFor(d, e.id)
+		played := ""
+		if ok {
+			played = fmt.Sprint(row.Played)
+		}
 		line := padLeft(rankAmong(numbers, e.number, e.stat.Better), statRankWidth) + "  " +
-			padRight(e.name, nameWidth) + padLeft(e.stat.Value, statValueWidth)
+			padRight(e.name, nameWidth) + padLeft(played, playedWidth) + padLeft(e.stat.Value, statValueWidth)
 		rate := perGameText(e.stat)
-		if row, ok := standingFor(d, e.id); ok && row.IsTeam {
+		if ok && row.IsTeam {
 			line = teamRowStyle.Render(line + rate)
 		} else {
 			line += dimStyle.Render(rate)
@@ -156,7 +162,7 @@ func rankingLines(d *ticker.Document, c leagueCategory, width int, perGame bool)
 		lines = append(lines, line)
 	}
 	if avg, ok := findStat(d.LeagueAverages, c.group, c.label); ok {
-		lines = append(lines, dimStyle.Render(padRight("", statRankWidth+2)+padRight("League average", nameWidth)+
+		lines = append(lines, dimStyle.Render(padRight("", statRankWidth+2)+padRight("League average", nameWidth+playedWidth)+
 			padLeft(avg.Value, statValueWidth)+perGameText(avg)))
 	}
 	return fit(lines, width)

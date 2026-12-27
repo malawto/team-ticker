@@ -637,7 +637,7 @@ func (m model) overview(now time.Time) []string {
 			section("Latest news", headlineLines(limit(teamFirst(d.News), 10), w, now)),
 		)
 	}
-	top := fit(hero(d, now), m.width)
+	top := fit(hero(d, now, m.width), m.width)
 	if m.width < 110 {
 		return joinSections(top, side(m.width), section(tableTitle(d, "Table"), tableLines(d.Table(), m.width, -1)))
 	}

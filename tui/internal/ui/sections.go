@@ -80,8 +80,8 @@ func countdown(until time.Duration) string {
 }
 
 // hero is the mode-specific block at the top: the live or final score with
-// its scorers, or when the next match is.
-func hero(doc *ticker.Document, now time.Time) []string {
+// its scorers and statistics, or when the next match is.
+func hero(doc *ticker.Document, now time.Time, width int) []string {
 	switch {
 	case doc.Mode == "live" && doc.Live != nil:
 		l := doc.Live
@@ -96,7 +96,7 @@ func hero(doc *ticker.Document, now time.Time) []string {
 			scoreStyle.Render(scoreText(l.Score.Team)+" — "+scoreText(l.Score.Opponent)) +
 				"  " + dimStyle.Render(strings.Join(detail, ", ")),
 		}
-		return append(append(lines, eventLines(l.Events)...), matchStatLines(l.Stats)...)
+		return append(append(lines, eventLines(l.Events)...), ownStatLines(doc, l.EventID, l.HomeAway, l.Stats, width)...)
 
 	case doc.Mode == "matchday" && doc.Matchday != nil:
 		m := doc.Matchday
@@ -104,7 +104,7 @@ func hero(doc *ticker.Document, now time.Time) []string {
 		if m.FinalScore != nil {
 			lines = append(lines, scoreStyle.Render(
 				"Final: "+scoreText(m.FinalScore.Team)+" — "+scoreText(m.FinalScore.Opponent)))
-			return append(append(lines, eventLines(m.Events)...), matchStatLines(m.Stats)...)
+			return append(append(lines, eventLines(m.Events)...), ownStatLines(doc, m.EventID, m.HomeAway, m.Stats, width)...)
 		}
 		return append(lines, dimStyle.Render("Kick-off: "+kickoffWithCountdown(m.KickoffUTC, now)))
 
@@ -156,6 +156,32 @@ func eventLines(events []ticker.MatchEvent) []string {
 		lines = append(lines, line)
 	}
 	return lines
+}
+
+// ownStatLines is the statistics of the team's current match, its own figures
+// first: every one in its report, in two columns if there's room, or without a
+// report the few that come with the score.
+func ownStatLines(doc *ticker.Document, eventID, homeAway string, few []ticker.MatchStat, width int) []string {
+	r, ok := doc.MatchReports[eventID]
+	if !ok || eventID == "" || len(r.Stats) == 0 {
+		return matchStatLines(few)
+	}
+	if homeAway == "away" {
+		r.HomeAbbreviation, r.AwayAbbreviation = r.AwayAbbreviation, r.HomeAbbreviation
+		r.Stats = slices.Clone(r.Stats)
+		for i, s := range r.Stats {
+			s.Home, s.Away = s.Away, s.Home
+			s.Ahead = map[string]string{"home": "away", "away": "home"}[s.Ahead]
+			r.Stats[i] = s
+		}
+	}
+	if width < 2*reportStatsWidth+3 {
+		return append([]string{""}, reportStatLines(r)...)
+	}
+	left, right := r, r
+	half := (len(r.Stats) + 1) / 2
+	left.Stats, right.Stats = r.Stats[:half], r.Stats[half:]
+	return append([]string{""}, columns(reportStatLines(left), reportStatLines(right), reportStatsWidth)...)
 }
 
 // matchStatLines lays out both teams' match statistics around a centred
