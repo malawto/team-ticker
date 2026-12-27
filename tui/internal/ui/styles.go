@@ -26,7 +26,7 @@ var (
 				Underline(true).
 				Foreground(fgColor)
 
-	// The box around today on the scores tab.
+	// The box around today on the scores tab, and the help page's headings.
 	todayBorderStyle = lipgloss.NewStyle().Foreground(matchdayColor)
 	todayLabelStyle  = lipgloss.NewStyle().Bold(true).Foreground(matchdayColor)
 
