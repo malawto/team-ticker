@@ -176,7 +176,7 @@ func rankingLines(d *ticker.Document, c leagueCategory, width int, perGame bool)
 			clubs = "1 club's"
 		}
 		lines = append(lines, "")
-		for _, l := range wrap("ESPN hasn't added "+clubs+" latest match to these stats yet. Pl is the matches counted.", width) {
+		for _, l := range wrap("Feed hasn't added "+clubs+" latest match to these stats yet. Pl is the matches counted.", width) {
 			lines = append(lines, warnStyle.Render(l))
 		}
 	}

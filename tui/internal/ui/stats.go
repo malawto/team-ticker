@@ -105,7 +105,7 @@ func seasonBlock(d *ticker.Document, teamID string, groups []ticker.StatGroup, w
 	}
 	if covered, played := statsPlayed(d, teamID); len(lines) > 0 && covered < played {
 		lines = append(lines, "")
-		for _, l := range wrap("ESPN hasn't added the latest match to these stats yet.", width) {
+		for _, l := range wrap("Feed hasn't added the latest match to these stats yet.", width) {
 			lines = append(lines, warnStyle.Render(l))
 		}
 	}
