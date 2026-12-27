@@ -57,6 +57,7 @@ var helpSections = []helpSection{
 func (m model) aboutSection() helpSection {
 	entries := []helpEntry{
 		{"team-ticker-view", strings.TrimSpace(m.version + " · github.com/malawto/team-ticker")},
+		{"Your team", "Set in the backend, not here: TEAM_ID and LEAGUE in backend/.env. \"Choosing your team\" in the project's README has the steps."},
 		{"ESPN", "Scores, fixtures, results, tables, lineups, game logs, team and player stats, and news. From site.api.espn.com and sports.core.api.espn.com."},
 		{"BBC Sport", "News, from the RSS feeds at feeds.bbci.co.uk."},
 		{"Worked out here", "The live table, form, ranks, league averages, per-game figures and most percentages."},
