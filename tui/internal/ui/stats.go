@@ -45,7 +45,7 @@ func statsLines(d *ticker.Document, width, sortBy int) []string {
 		}
 	}
 	title := name + " · " + only + playedText(d, own)
-	season := seasonBlock(d, d.SeasonStats, width)
+	season := seasonBlock(d, own, d.SeasonStats, width)
 
 	return joinSections(
 		section(title, season),
@@ -62,20 +62,34 @@ func leagueOnly(d *ticker.Document) string {
 	return "league only"
 }
 
-// playedText adds a club's matches played to a season heading, if known.
-func playedText(d *ticker.Document, teamID string) string {
-	row, ok := standingFor(d, teamID)
-	switch {
-	case !ok:
-		return ""
-	case row.Played == 1:
-		return " · 1 match played"
+// statsPlayed is how many matches a club's season stats cover, and how many
+// it has played by the table. Either is 0 if unknown.
+func statsPlayed(d *ticker.Document, teamID string) (covered, played int) {
+	if row, ok := standingFor(d, teamID); ok {
+		played = row.Played
 	}
-	return fmt.Sprintf(" · %d matches played", row.Played)
+	if covered = d.Teams[teamID].StatsPlayed; covered == 0 {
+		covered = played // an older backend
+	}
+	return covered, played
 }
 
-// seasonBlock lays out season stat groups, in two columns when there's room.
-func seasonBlock(d *ticker.Document, groups []ticker.StatGroup, width int) []string {
+// playedText adds the matches a club's stats cover to a season heading.
+func playedText(d *ticker.Document, teamID string) string {
+	covered, played := statsPlayed(d, teamID)
+	switch {
+	case covered == 0:
+		return ""
+	case covered < played:
+		return fmt.Sprintf(" · %d of %d matches", covered, played)
+	case covered == 1:
+		return " · 1 match played"
+	}
+	return fmt.Sprintf(" · %d matches played", covered)
+}
+
+// seasonBlock lays out a club's season stat groups, in two columns when there's room.
+func seasonBlock(d *ticker.Document, teamID string, groups []ticker.StatGroup, width int) []string {
 	need := 110
 	if len(d.LeagueAverages) > 0 || len(d.Teams) > 1 {
 		need = 2*statGroupWidth + 3
@@ -88,6 +102,12 @@ func seasonBlock(d *ticker.Document, groups []ticker.StatGroup, width int) []str
 			statGroupLines(d, groups[half:], colWidth), colWidth)
 	} else {
 		lines = statGroupLines(d, groups, width)
+	}
+	if covered, played := statsPlayed(d, teamID); len(lines) > 0 && covered < played {
+		lines = append(lines, "")
+		for _, l := range wrap("ESPN hasn't added the latest match to these stats yet.", width) {
+			lines = append(lines, warnStyle.Render(l))
+		}
 	}
 	if len(lines) > 0 && len(d.Teams) > 1 {
 		note := "Rank is by total or percentage, 1st being best (most, for saves, interceptions and clearances); = is a tie. League averages and colours are per game."

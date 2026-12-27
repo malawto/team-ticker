@@ -1146,13 +1146,15 @@ def team_pages(
         if not team_id:
             continue
         stats = season_values((team_stats or {}).get(team_id))
+        covered = matches_covered(stats, row.get("played"))
         if stats:
             values.append(stats)
-            played.append(row.get("played") or 0)
+            played.append(covered)
         teams[team_id] = {
             "name": row["team"],
             "abbreviation": row["abbreviation"],
-            "season_stats": season_stat_groups(None, row.get("played") or 0, stats),
+            "season_stats": season_stat_groups(None, covered, stats),
+            "stats_played": covered if stats else None,
             "players": own_players if team_id == str(own_id)
             else players_from_roster((team_rosters or {}).get(team_id)),
         }
@@ -1301,6 +1303,13 @@ def _percent(part: float, whole: float) -> str:
 def season_values(season_data: Optional[dict]) -> dict[str, float]:
     """A team's raw season stats, {name: value}."""
     return _stat_values(((season_data or {}).get("splits") or {}).get("categories"))
+
+
+def matches_covered(stats: dict[str, float], played: Optional[int]) -> int:
+    """How many matches a team's raw season stats cover. ESPN adds a match to
+    them many hours after adding it to the standings, so `played` from the
+    standings is only a fallback."""
+    return int(stats.get("appearances") or played or 0)
 
 
 def league_average_values(teams: list[dict[str, float]]) -> dict[str, float]:
@@ -1997,7 +2006,10 @@ def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
             if report
         },
         "season_stats": season_stat_groups(
-            extras.get("season_stats"), (team_row or {}).get("played") or 0
+            extras.get("season_stats"),
+            matches_covered(
+                season_values(extras.get("season_stats")), (team_row or {}).get("played")
+            ),
         ),
         "players": players,
         "teams": teams,

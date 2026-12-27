@@ -145,11 +145,16 @@ func rankingLines(d *ticker.Document, c leagueCategory, width int, perGame bool)
 		dimStyle.Render(padLeft("Rank", statRankWidth)+"  "+padRight("Team", nameWidth)+padLeft("Pl", playedWidth)+padLeft("", statValueWidth-len("Total"))) +
 			total.Render("Total") + padLeft("", statPerGameWidth-len("Per game")) + rate.Render("Per game"),
 	}
+	behind := 0
 	for _, e := range entries {
 		row, ok := standingFor(d, e.id)
+		covered, all := statsPlayed(d, e.id)
+		if covered < all {
+			behind++
+		}
 		played := ""
-		if ok {
-			played = fmt.Sprint(row.Played)
+		if covered > 0 {
+			played = fmt.Sprint(covered)
 		}
 		line := padLeft(rankAmong(numbers, e.number, e.stat.Better), statRankWidth) + "  " +
 			padRight(e.name, nameWidth) + padLeft(played, playedWidth) + padLeft(e.stat.Value, statValueWidth)
@@ -164,6 +169,16 @@ func rankingLines(d *ticker.Document, c leagueCategory, width int, perGame bool)
 	if avg, ok := findStat(d.LeagueAverages, c.group, c.label); ok {
 		lines = append(lines, dimStyle.Render(padRight("", statRankWidth+2)+padRight("League average", nameWidth+playedWidth)+
 			padLeft(avg.Value, statValueWidth)+perGameText(avg)))
+	}
+	if behind > 0 {
+		clubs := fmt.Sprintf("%d clubs'", behind)
+		if behind == 1 {
+			clubs = "1 club's"
+		}
+		lines = append(lines, "")
+		for _, l := range wrap("ESPN hasn't added "+clubs+" latest match to these stats yet. Pl is the matches counted.", width) {
+			lines = append(lines, warnStyle.Render(l))
+		}
 	}
 	return fit(lines, width)
 }
