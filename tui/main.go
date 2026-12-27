@@ -18,7 +18,7 @@ import (
 	"github.com/mikelawton/team-ticker-view/internal/ui"
 )
 
-const version = "0.17.1"
+const version = "0.17.2"
 
 func main() {
 	var (

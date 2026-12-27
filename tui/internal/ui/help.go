@@ -4,16 +4,18 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // helpWidth keeps the help page's lines short enough to read comfortably.
-const helpWidth = 100
+const helpWidth = 84
 
 type helpEntry struct{ term, text string }
 
 type helpSection struct {
 	title   string
 	entries []helpEntry
+	compact bool // one-line entries, which don't need space between them
 }
 
 var helpSections = []helpSection{
@@ -21,12 +23,13 @@ var helpSections = []helpSection{
 		{"1-7, tab", "Switch tabs."},
 		{"↑ ↓, PgUp PgDn", "Select or scroll; g and G go to the top and bottom."},
 		{"enter, esc", "Open the selected match, club or story; go back."},
-		{"s", "Team Stats and club pages: sort the squad. League Stats: rank by total or per game."},
+		{"s", "Sort the squad; on League Stats, total or per game."},
 		{"t", "News: your team's stories only, or all."},
-		{"a, d", "Alerts and stream delay. + and - change the delay by a second."},
+		{"a, d", "Alerts and stream delay."},
+		{"+, -", "Change the delay by a second."},
 		{"m", "Mute alerts for a match, or unmute it."},
 		{"r, q", "Refresh now; quit."},
-	}},
+	}, true},
 	{"Stats", []helpEntry{
 		{"Matches played", "How many matches the stats cover. The feed can add a match to them many hours after the table has it; a note says when one is missing."},
 		{"Rank", "Place among the league's clubs by season total, or by percentage where there's no total. 1st is best: the fewest for goals conceded, fouls or cards, for example. = is a tie."},
@@ -39,7 +42,7 @@ var helpSections = []helpSection{
 		{"Clean sheets", "Matches without conceding."},
 		{"No better or worse", "Saves, interceptions and clearances rank the most first, but have no colour: a high figure can just mean a lot of defending."},
 		{"Competitions", "Season stats count league matches only, not cups or Europe."},
-	}},
+	}, false},
 	{"Table and matches", []helpEntry{
 		{"Pl W D L", "Played, won, drawn, lost. GF and GA are goals for and against, GD the difference."},
 		{"Form", "The last five league results, the latest on the right."},
@@ -47,10 +50,10 @@ var helpSections = []helpSection{
 		{"● ▲ ▼", "While matches are on, the table is as it stands: ● is playing now, ▲ and ▼ are places gained and lost."},
 		{"Match stats", "The better figure is green."},
 		{"★", "A story about your team."},
-	}},
+	}, false},
 	{"Delay", []helpEntry{
 		{"Stream delay", "Keeps everything shown at least that far behind the backend's data, so it doesn't get ahead of your stream. It can be further behind, as the backend checks a live match every 15 seconds and the feed has a lag of its own."},
-	}},
+	}, false},
 }
 
 // aboutSection says where the data comes from.
@@ -76,7 +79,7 @@ func (m model) aboutSection() helpSection {
 		entries = append(entries, helpEntry{"Showing", strings.Join(showing, " · ")})
 	}
 	return helpSection{"About", append(entries,
-		helpEntry{"Unofficial", "Not connected with ESPN, the BBC, the league or any club. ESPN doesn't document these feeds, so they can change or stop without notice."})}
+		helpEntry{"Unofficial", "Not connected with ESPN, the BBC, the league or any club. ESPN doesn't document these feeds, so they can change or stop without notice."}), false}
 }
 
 func (m model) helpLines() []string {
@@ -84,17 +87,21 @@ func (m model) helpLines() []string {
 	width := min(m.width, helpWidth)
 	var sections [][]string
 	for _, s := range append(helpSections[:len(helpSections):len(helpSections)], m.aboutSection()) {
-		var lines []string
-		for _, e := range s.entries {
+		rule := strings.Repeat("─", max(0, width-ansi.StringWidth(s.title)-1))
+		lines := []string{todayLabelStyle.Render(s.title) + " " + dimStyle.Render(rule), ""}
+		for n, e := range s.entries {
+			if n > 0 && !s.compact {
+				lines = append(lines, "")
+			}
 			for i, l := range wrap(e.text, width-termWidth-2) {
 				term := ""
 				if i == 0 {
 					term = e.term
 				}
-				lines = append(lines, "  "+padRight(term, termWidth)+dimStyle.Render(l))
+				lines = append(lines, "  "+headingStyle.Render(padRight(term, termWidth))+l)
 			}
 		}
-		sections = append(sections, section(s.title, lines))
+		sections = append(sections, lines)
 	}
 	return fit(joinSections(sections...), m.width)
 }
