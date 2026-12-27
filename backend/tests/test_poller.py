@@ -49,6 +49,8 @@ from poller import (
     push_kuma_heartbeat,
     recent_results,
     season_of,
+    team_matches,
+    team_page_matches,
     season_stat_groups,
     table_slice_from_standings,
     upcoming_fixtures,
@@ -1025,6 +1027,35 @@ class PlayersTests(unittest.TestCase):
         })
         minutes = {p["name"]: p["minutes"] for p in players}
         self.assertEqual(minutes, {"Keeper": 1440, "Missing": None, "Bad id": None})
+
+
+class TeamPageMatchesTests(unittest.TestCase):
+    def test_last_and_next_in_all_competitions(self):
+        schedule = [
+            _event(f"2026-12-{day:02}T15:00Z", ARSENAL, EVERTON, "post", (day, 0))
+            for day in range(1, 8)
+        ] + [
+            _event("2027-01-09T15:00Z", EVERTON, ARSENAL, slug="eng.fa"),
+            _event("2027-01-02T15:00Z", ARSENAL, MAN_CITY),
+        ]
+        page = team_page_matches(team_matches({"events": schedule}, "359"), [], "359", NOW)
+        self.assertEqual([m["score"]["team"] for m in page["results"]], [7, 6, 5, 4, 3])
+        self.assertEqual([m["opponent"] for m in page["fixtures"]],
+                         ["Manchester City", "Everton"])
+        self.assertEqual(page["fixtures"][1]["competition"], "ENG.FA")
+
+    def test_league_match_finished_since_the_schedule_was_fetched(self):
+        date = "2026-12-21T09:00Z"
+        old = _event("2026-12-12T15:00Z", ARSENAL, LIVERPOOL, "post", (0, 0))
+        schedule = team_matches({"events": [old, _event(date, EVERTON, ARSENAL)]}, "359")
+        league = league_matches(
+            [{"events": [old, _event(date, EVERTON, ARSENAL, "post", (1, 3))]}], "364")
+        page = team_page_matches(schedule, league, "359", NOW)
+        self.assertEqual([m["opponent"] for m in page["results"]], ["Everton", "Liverpool"])
+        self.assertEqual(page["results"][0]["score"], {"team": 3, "opponent": 1})
+        self.assertEqual(page["results"][0]["home_away"], "away")
+        self.assertEqual(page["results"][0]["competition"], "ENG.1")
+        self.assertEqual(page["fixtures"], [])
 
 
 class TeamPagesTests(unittest.TestCase):

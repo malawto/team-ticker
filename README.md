@@ -165,9 +165,9 @@ knowledge:
   rejects `all` as the league slug. It also lacks minutes played, so the
   poller fetches `.../seasons/<year>/types/<type>/athletes/<id>/statistics`
   on the same host for each player who has appeared, at most hourly.
-- **Other clubs' stats and squads** come from the same season-stats and
-  roster endpoints, with team ids from the standings: 40 requests, cached
-  for an hour.
+- **Other clubs' stats, squads and matches** come from the same season-stats,
+  roster and schedule endpoints, with team ids from the standings: about 80
+  requests, cached for an hour.
 - **Standings leave out matches in progress**, and may take a while to include
   finished ones. For the live table the poller compares each club's games played
   with how many of its matches have started, so none is counted twice.
@@ -276,7 +276,8 @@ if its source is unavailable. `idle` also carries `table`, `full_table` and
   ],
   "teams": {
     "359": { "name": "Arsenal", "abbreviation": "ARS",
-             "season_stats": [ ... ], "stats_played": 16, "players": [ ... ] }
+             "season_stats": [ ... ], "stats_played": 16, "players": [ ... ],
+             "results": [ ... ], "fixtures": [ ... ] }
   },
   "league_averages": [ ... ],
   "leaders": {
@@ -296,7 +297,8 @@ if its source is unavailable. `idle` also carries `table`, `full_table` and
 figure or percentage that's comparable between teams, and `better` says
 whether `"high"` or `"low"` is better (`null` when neither). `teams` has
 every league club's season stats and squad by ESPN team id (only the
-configured team's squad has minutes). `stats_played` is how many matches those
+configured team's squad has minutes), and its last five `results` and next
+five `fixtures` in all competitions, shaped like the top-level ones. `stats_played` is how many matches those
 stats cover: ESPN adds a match to them many hours after the table, and
 per-game figures are worked out from it. `league_averages` averages the
 clubs' season stats. `live_table` is `standings` with the
@@ -344,7 +346,7 @@ running backend and refreshes itself every minute.
 | Tab | Shows |
 |---|---|
 | 1 Overview | Current or next match, table, fixtures, results, top news |
-| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones. While league matches are on it's the table as it stands: `●` marks the teams playing, `▲`/`▼` places gained and lost. `enter` opens the selected club's season stats with league ranks and averages, and its squad |
+| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones. While league matches are on it's the table as it stands: `●` marks the teams playing, `▲`/`▼` places gained and lost. `enter` opens the selected club's season stats with league ranks and averages, its squad, and its last five and next five matches in all competitions (right of the squad, or above it in a window narrower than about 125) |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions; `enter` opens the same match pages as Scores (upcoming matches need a league opponent) |
 | 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a started one's game log, updating while it's on (goals with running score, cards, substitutions) and match stats (the better figure in green), with the lineups; otherwise the two clubs' season stats side by side with the league average, and the lineups once they're out, about an hour before kick-off |

@@ -131,6 +131,45 @@ func TestApp_TableOpensTeamPage(t *testing.T) {
 	}
 }
 
+func TestTeamPageLines_Matches(t *testing.T) {
+	doc := testDoc()
+	page := doc.Teams["101"]
+	page.Results = []ticker.Match{{Opponent: "Fulham", HomeAway: "away", Competition: "FA Cup",
+		KickoffUTC: "2026-12-19T15:00Z", Score: &ticker.Score{Team: intPtr(2), Opponent: intPtr(1)}}}
+	page.Fixtures = []ticker.Match{{Opponent: "Brentford", HomeAway: "home", Competition: "Premier League",
+		KickoffUTC: "2027-01-02T15:00Z"}}
+	doc.Teams["101"] = page
+
+	find := func(lines []string, text string) int {
+		for i, line := range lines {
+			if strings.Contains(ansi.Strip(line), text) {
+				return i
+			}
+		}
+		t.Fatalf("missing %q:\n%s", text, ansi.Strip(strings.Join(lines, "\n")))
+		return -1
+	}
+	wide := teamPageLines(doc, "101", 160, 0)
+	if find(wide, "Squad ·") != find(wide, "Last 1 · all competitions") {
+		t.Error("matches aren't beside the squad in a wide window")
+	}
+	narrow := teamPageLines(doc, "101", 80, 0)
+	if find(narrow, "Next 1 · all competitions") >= find(narrow, "Squad ·") {
+		t.Error("matches aren't above the squad in a narrow window")
+	}
+	for _, lines := range [][]string{wide, narrow} {
+		find(lines, "W 2-1   at Fulham")
+		find(lines, "vs Brentford")
+	}
+
+	// An older backend sends no matches.
+	for _, line := range teamPageLines(testDoc(), "101", 160, 0) {
+		if strings.Contains(line, "all competitions") {
+			t.Errorf("heading without matches: %q", ansi.Strip(line))
+		}
+	}
+}
+
 func TestApp_ScoresOpenComparison(t *testing.T) {
 	m := send(loaded(100, 40), key("5"), key("G"), key("enter"))
 	view := ansi.Strip(m.View())

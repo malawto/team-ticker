@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"github.com/mikelawton/team-ticker-view/internal/ticker"
 )
 
@@ -47,8 +49,14 @@ func standingText(r ticker.TableRow) string {
 	return text
 }
 
+// minMatchesWidth is the least room for a club's matches beside its squad:
+// enough for the kick-off and most of the opponent's name.
+const minMatchesWidth = 44
+
 // teamPageLines is one club's page: where it stands, its season stats
-// with league ranks and averages, and its squad.
+// with league ranks and averages, its squad, and its last and next matches.
+// Those go to the right of the squad, or above it in a narrow window, where
+// they'd be hard to find below such a long list.
 func teamPageLines(d *ticker.Document, teamID string, width, sortBy int) []string {
 	page, ok := d.Teams[teamID]
 	if !ok {
@@ -59,11 +67,31 @@ func teamPageLines(d *ticker.Document, teamID string, width, sortBy int) []strin
 		top = []string{standingText(row)}
 	}
 	only := leagueOnly(d)
-	return joinSections(
+	head := joinSections(
 		section(page.Name, top),
 		section("Season · "+only+playedText(d, teamID), seasonBlock(d, teamID, page.SeasonStats, width)),
-		section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(page.Players, width, sortBy)),
 	)
+	squad := section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(page.Players, width, sortBy))
+	matches := func(width int) []string {
+		return joinSections(
+			section(fmt.Sprintf("Last %d · all competitions", len(page.Results)), resultLines(page.Results, width)),
+			section(fmt.Sprintf("Next %d · all competitions", len(page.Fixtures)), fixtureLines(page.Fixtures, width, nil)),
+		)
+	}
+
+	squadWidth := 0
+	for _, line := range squad {
+		squadWidth = max(squadWidth, ansi.StringWidth(line))
+	}
+	right := width - squadWidth - 3 // the gap columns leaves
+	if len(squad) == 0 || right < minMatchesWidth {
+		return joinSections(head, matches(width), squad)
+	}
+	beside := matches(right)
+	if len(beside) == 0 {
+		return joinSections(head, squad)
+	}
+	return joinSections(head, columns(squad, beside, squadWidth))
 }
 
 // compareLines puts two clubs' season stats side by side, bolding the

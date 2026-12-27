@@ -173,7 +173,7 @@ type StatRow struct {
 	Better  string   `json:"better"`
 }
 
-// TeamPage is one club's season stats and league squad. Only the
+// TeamPage is one club's season stats, league squad and matches. Only the
 // configured team's squad has minutes.
 type TeamPage struct {
 	Name         string      `json:"name"`
@@ -183,6 +183,10 @@ type TeamPage struct {
 	// than the table has; 0 if unknown.
 	StatsPlayed int      `json:"stats_played"`
 	Players     []Player `json:"players"`
+	// The last five, newest first, and next five in all competitions. Older
+	// backends send neither.
+	Results  []Match `json:"results"`
+	Fixtures []Match `json:"fixtures"`
 }
 
 // Player is one squad member's league statistics this season. Position is
