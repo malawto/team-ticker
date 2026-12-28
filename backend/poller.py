@@ -115,8 +115,9 @@ ATHLETE_STATS_URL_TEMPLATE = (
     "seasons/{year}/types/{season_type}/athletes/{athlete_id}/statistics"
 )
 ATHLETE_STATS_TTL_SECONDS = 60 * 60
-# Every other club's season stats and squad, for the drill-downs and league
-# averages: 40 requests, so refreshed hourly like the per-player stats.
+# Every other club's season stats, squad and matches, for the drill-downs and
+# league averages: about 80 requests, so refreshed hourly like the per-player
+# stats.
 OTHER_TEAMS_TTL_SECONDS = 60 * 60
 # Match reports (events and statistics) for recent finished matches: about
 # 30, each its own request. They rarely change once a match is well over, but
@@ -142,6 +143,7 @@ STANDINGS_LAG = timedelta(hours=6)
 LEAGUE_SCORES_PAST_DAYS = 8
 LEAGUE_SCORES_FUTURE_DAYS = 10
 FORM_LENGTH = 5
+TEAM_PAGE_MATCHES = 5  # each, of a club's latest results and next fixtures
 
 FIXTURES_LIMIT = 15
 RESULTS_LIMIT = 15
@@ -458,6 +460,17 @@ class ExtrasCache:
         return None
 
 
+def fetch_team_matches(
+    session: requests.Session, team_id: str, params: Optional[dict]
+) -> Optional[list[dict]]:
+    """A club's schedule, normalized so that the cache doesn't hold every
+    club's raw one, about 250 KB each. None if the fetch failed."""
+    data = fetch_json(
+        session, TEAM_SCHEDULE_URL_TEMPLATE.format(team_id=team_id), params=params
+    )
+    return None if data is None else team_matches(data, team_id)
+
+
 def fetch_extras(
     session: requests.Session, config: Config, cache: ExtrasCache, now: datetime
 ) -> dict:
@@ -506,6 +519,7 @@ def fetch_extras(
         "athlete_stats": {},
         "team_stats": {},
         "team_rosters": {},
+        "team_matches": {},
         "match_reports": {},
         "completed_earlier": None,
         "league_months": [
@@ -546,6 +560,9 @@ def fetch_extras(
             if other_id == str(config.team_id):
                 extras["team_stats"][other_id] = extras["season_stats"]
                 extras["team_rosters"][other_id] = extras["roster"]
+                extras["team_matches"][other_id] = team_matches(
+                    extras["results"], other_id
+                ) + team_matches(extras["fixtures"], other_id)
                 continue
             stats_url = SEASON_STATS_URL_TEMPLATE.format(
                 league=config.league, team_id=other_id, **season
@@ -561,6 +578,18 @@ def fetch_extras(
                 lambda url=roster_url: fetch_json(session, url),
                 ttl=OTHER_TEAMS_TTL_SECONDS,
             )
+            extras["team_matches"][other_id] = [
+                match
+                for kind, params in (("results", None), ("fixtures", {"fixture": "true"}))
+                for match in cache.get(
+                    f"team_{kind}_{other_id}",
+                    lambda other_id=other_id, params=params: fetch_team_matches(
+                        session, other_id, params
+                    ),
+                    ttl=OTHER_TEAMS_TTL_SECONDS,
+                )
+                or []
+            ]
         for athlete_id in played_athlete_ids(extras["roster"]):
             athlete_url = ATHLETE_STATS_URL_TEMPLATE.format(
                 league=config.league, athlete_id=athlete_id, **season
@@ -827,13 +856,17 @@ def upcoming_fixtures(
     limit: int = FIXTURES_LIMIT,
 ) -> list[dict]:
     """This team's not-yet-started matches, soonest first."""
+    return _upcoming(team_matches(fixtures_data, team_id), now, limit)
+
+
+def _upcoming(matches: list[dict], now: datetime, limit: int) -> list[dict]:
     keys = (
         "event_id", "opponent", "opponent_id", "opponent_abbreviation", "home_away",
         "kickoff_utc", "competition", "venue",
     )
     return [
         {key: match[key] for key in keys}
-        for match in team_matches(fixtures_data, team_id)
+        for match in matches
         if match["state"] == "pre" and _parse_utc(match["kickoff_utc"]) > now
     ][:limit]
 
@@ -843,16 +876,68 @@ def recent_results(
 ) -> list[dict]:
     """This team's finished matches, most recent first. Matches without a
     score (postponed, abandoned) are skipped."""
+    return _finished(team_matches(results_data, team_id), limit)
+
+
+def _finished(matches: list[dict], limit: int) -> list[dict]:
     keys = (
         "event_id", "opponent", "opponent_id", "opponent_abbreviation", "home_away",
         "kickoff_utc", "competition", "venue", "score",
     )
     results = [
         {key: match[key] for key in keys}
-        for match in team_matches(results_data, team_id)
+        for match in matches
         if match["state"] == "post" and None not in match["score"].values()
     ]
     return results[::-1][:limit]
+
+
+def team_page_matches(
+    matches: list[dict], league: list[dict], team_id: str, now: datetime,
+    limit: int = TEAM_PAGE_MATCHES,
+) -> dict[str, list[dict]]:
+    """A club's latest results, newest first, and next fixtures, soonest
+    first, in all competitions.
+
+    `matches` is its schedule, up to an hour old. `league` is league_matches,
+    which is kept current, so it supplies any league match finished since.
+    """
+    finished = {
+        match["event_id"]: match
+        for match in league
+        if match["completed"] and team_id in (match["home_id"], match["away_id"])
+        and None not in (match["home_score"], match["away_score"])
+    }
+    known = {match["event_id"] for match in matches if match["state"] == "post"}
+    league_ids = {match["event_id"] for match in league}
+    competition = next(
+        (m["competition"] for m in matches if m["event_id"] in league_ids), ""
+    )
+    merged = [match for match in matches if match["event_id"] not in finished.keys() - known]
+    for event_id in finished.keys() - known:
+        match = finished[event_id]
+        side, other = (
+            ("home", "away") if team_id == match["home_id"] else ("away", "home")
+        )
+        merged.append(
+            {
+                "event_id": event_id,
+                "opponent": match[other],
+                "opponent_id": match[f"{other}_id"],
+                "opponent_abbreviation": match[other][:3].upper(),
+                "home_away": side,
+                "kickoff_utc": match["kickoff_utc"],
+                "competition": competition,
+                "venue": "",
+                "state": "post",
+                "score": {"team": match[f"{side}_score"], "opponent": match[f"{other}_score"]},
+            }
+        )
+    merged.sort(key=lambda match: _parse_utc(match["kickoff_utc"]))
+    return {
+        "results": _finished(merged, limit),
+        "fixtures": _upcoming(merged, now, limit),
+    }
 
 
 def next_fixture(fixtures_data: Optional[dict], team_id: str, now: datetime) -> dict:
@@ -1133,11 +1218,12 @@ def standings_team_ids(standings_data: Optional[dict]) -> list[str]:
 
 def team_pages(
     table: list[dict], team_stats: dict, team_rosters: dict, own_id: str,
-    own_players: list[dict],
+    own_players: list[dict], matches: Optional[dict] = None,
 ) -> tuple[dict, list[dict]]:
     """Every club's season stats and squad, keyed by team id, plus the league
     averages of the season stats. The configured team's squad comes in
-    already built (with minutes); other squads have none."""
+    already built (with minutes); other squads have none. `matches` is
+    team_page_matches by team id."""
     teams: dict[str, dict] = {}
     values = []
     played = []
@@ -1157,6 +1243,7 @@ def team_pages(
             "stats_played": covered if stats else None,
             "players": own_players if team_id == str(own_id)
             else players_from_roster((team_rosters or {}).get(team_id)),
+            **((matches or {}).get(team_id) or {"results": [], "fixtures": []}),
         }
     averages = []
     if values:
@@ -1983,6 +2070,10 @@ def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
     teams, league_averages = team_pages(
         table, extras.get("team_stats") or {}, extras.get("team_rosters") or {},
         team_id, players,
+        {
+            club: team_page_matches(club_matches, matches, club, now)
+            for club, club_matches in (extras.get("team_matches") or {}).items()
+        },
     )
     team_name = (team_row or {}).get("team") or (
         (extras.get("fixtures") or {}).get("team") or {}
