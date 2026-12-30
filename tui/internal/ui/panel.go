@@ -94,7 +94,7 @@ func (m *model) setDelay(delay time.Duration) tea.Cmd {
 			m.notice += " (not saved: " + err.Error() + ")"
 		}
 	}
-	return m.release(time.Now())
+	return m.release(clock())
 }
 
 // handlePanelKey is handleKey while the panel is open.

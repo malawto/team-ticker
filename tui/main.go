@@ -18,7 +18,7 @@ import (
 	"github.com/mikelawton/team-ticker-view/internal/ui"
 )
 
-const version = "0.18.0"
+const version = "0.19.0"
 
 func main() {
 	var (
@@ -26,6 +26,9 @@ func main() {
 		setURL  = flag.String("set-url", "", "save this URL as the default and exit (no fetch)")
 		timeout = flag.Duration("timeout", 5*time.Second, "HTTP request timeout")
 		once    = flag.Bool("once", false, "print one page and exit instead of starting the interactive UI")
+		replay  = flag.String("replay", "", "replay a recorded match, from a file or URL, instead of showing what's on now")
+		speed   = flag.Float64("speed", 10, "with -replay, how many times faster than it happened")
+		from    = flag.Duration("from", 0, "with -replay, how far into the recording to start, e.g. 1h30m")
 		showVer = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
@@ -42,6 +45,14 @@ func main() {
 		}
 		path, _ := config.Path()
 		fmt.Printf("Saved %s to %s\n", *setURL, path)
+		return
+	}
+
+	if *replay != "" {
+		if err := runReplay(*replay, *speed, *from, *timeout, *once); err != nil {
+			fmt.Fprintln(os.Stderr, "team-ticker-view:", err)
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -74,7 +85,7 @@ func main() {
 			Delay: delay, SaveDelay: config.SaveAlertDelay,
 			Muted: muted, SaveMuted: config.SaveMuted,
 		}
-		if err := ui.Run(version, fetch, settings); err != nil {
+		if err := ui.Run(version, fetch, settings, nil); err != nil {
 			fmt.Fprintln(os.Stderr, "team-ticker-view:", err)
 			os.Exit(1)
 		}
@@ -88,6 +99,44 @@ func main() {
 	}
 
 	fmt.Print(ui.Render(doc))
+}
+
+// runReplay plays a recorded match with alerts on and no delay, whatever the
+// saved settings, and saves no changes to them. once prints the page as of
+// from instead.
+func runReplay(recording string, speed float64, from, timeout time.Duration, once bool) error {
+	if speed <= 0 {
+		return fmt.Errorf("-speed must be above zero")
+	}
+	// A recording is far bigger than ticker.json.
+	rec, err := ticker.OpenRecording(recording, max(timeout, time.Minute))
+	if err != nil {
+		return err
+	}
+	start := rec.Start().Add(from)
+	if start.After(rec.End()) {
+		return fmt.Errorf("-from is past the end: the recording is %s long", rec.End().Sub(rec.Start()).Round(time.Second))
+	}
+	if once {
+		doc, err := rec.At(start)
+		if err != nil {
+			return err
+		}
+		fmt.Print(ui.Render(doc))
+		return nil
+	}
+	began := time.Now()
+	clock := func() time.Time {
+		at := start.Add(time.Duration(float64(time.Since(began)) * speed))
+		if at.After(rec.End()) {
+			return rec.End()
+		}
+		return at
+	}
+	return ui.Run(fmt.Sprintf("%s replay %gx", version, speed),
+		func() (*ticker.Document, error) { return rec.At(clock()) },
+		ui.AlertSettings{On: true},
+		&ui.Replay{Clock: clock, Every: time.Second})
 }
 
 // resolveURL picks the ticker.json URL in order: the -url flag, then

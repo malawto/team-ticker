@@ -10,10 +10,31 @@ import (
 )
 
 // detailView is a page opened from a tab: a club's stats from the table, or
-// a match's report or head-to-head comparison from the scores or fixtures.
+// a match's report or head-to-head comparison from the scores or fixtures;
+// or from a club's stats, one of its players or its charts.
 type detailView struct {
-	teamID string              // set for a team page
+	teamID string              // set for a team page, a player's or charts
+	player string              // set for a player's page, see playerKey
+	trends bool                // set for charts
 	match  *ticker.LeagueMatch // set for a comparison
+
+	back       *detailView // the page to go back to, if not the tab
+	backOffset int
+}
+
+func (v *detailView) isTeamPage() bool { return v.teamID != "" && v.player == "" && !v.trends }
+
+// openOver opens a page that goes back to the current one, if there is one.
+func (m *model) openOver(v detailView) {
+	v.back, v.backOffset = m.detail, m.detailOffset
+	m.detail, m.detailOffset = &v, 0
+}
+
+// closeDetail goes back to the page or tab the open page came from.
+func (m *model) closeDetail() {
+	if m.detail != nil {
+		m.detail, m.detailOffset = m.detail.back, m.detail.backOffset
+	}
 }
 
 func ordinal(n int) string {
@@ -56,11 +77,12 @@ const minMatchesWidth = 44
 // teamPageLines is one club's page: where it stands, its season stats
 // with league ranks and averages, its squad, and its last and next matches.
 // Those go to the right of the squad, or above it in a narrow window, where
-// they'd be hard to find below such a long list.
-func teamPageLines(d *ticker.Document, teamID string, width, sortBy int) []string {
+// they'd be hard to find below such a long list. The player at index selected
+// (-1 for none) is highlighted; firstPlayer is the line of the first.
+func teamPageLines(d *ticker.Document, teamID string, width, sortBy, selected int) (lines []string, firstPlayer int) {
 	page, ok := d.Teams[teamID]
 	if !ok {
-		return []string{dimStyle.Render("No stats for this team yet.")}
+		return []string{dimStyle.Render("No stats for this team yet.")}, 0
 	}
 	var top []string
 	if row, ok := standingFor(d, teamID); ok {
@@ -71,7 +93,7 @@ func teamPageLines(d *ticker.Document, teamID string, width, sortBy int) []strin
 		section(page.Name, top),
 		section("Season · "+only+playedText(d, teamID), seasonBlock(d, teamID, page.SeasonStats, width)),
 	)
-	squad := section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(page.Players, width, sortBy))
+	squad := section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(page.Players, width, sortBy, selected))
 	matches := func(width int) []string {
 		return joinSections(
 			section(fmt.Sprintf("Last %d · all competitions", len(page.Results)), resultLines(page.Results, width)),
@@ -85,13 +107,17 @@ func teamPageLines(d *ticker.Document, teamID string, width, sortBy int) []strin
 	}
 	right := width - squadWidth - 3 // the gap columns leaves
 	if len(squad) == 0 || right < minMatchesWidth {
-		return joinSections(head, matches(width), squad)
+		lines = joinSections(head, matches(width), squad)
+		return lines, len(lines) - len(squad) + squadHeadings
 	}
 	beside := matches(right)
 	if len(beside) == 0 {
-		return joinSections(head, squad)
+		lines = joinSections(head, squad)
+		return lines, len(lines) - len(squad) + squadHeadings
 	}
-	return joinSections(head, columns(squad, beside, squadWidth))
+	both := columns(squad, beside, squadWidth)
+	lines = joinSections(head, both)
+	return lines, len(lines) - len(both) + squadHeadings
 }
 
 // compareLines puts two clubs' season stats side by side, bolding the
@@ -111,6 +137,9 @@ func compareLines(d *ticker.Document, match ticker.LeagueMatch, width int) []str
 	head := []string{dimStyle.Render(when)}
 	if lineups := lineupLines(d.MatchReports[match.EventID], width); len(lineups) > 0 {
 		head = append(append(head, ""), section("Lineups", lineups)...)
+	}
+	if preview := previewLines(d, match, width); match.State == "pre" && len(preview) > 0 {
+		head = append(append(head, ""), preview...)
 	}
 	if !okHome || !okAway {
 		return section(title, append(head, "", dimStyle.Render("No season stats for one of these teams yet.")))

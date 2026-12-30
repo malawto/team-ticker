@@ -21,6 +21,15 @@ const refreshEvery = time.Minute
 // seconds of the backend having it, or of the chosen delay.
 const refreshLive = 10 * time.Second
 
+// clock is the time everything is shown as of; a replay has its own.
+var clock = time.Now
+
+// Replay plays a recording instead of showing what's on now.
+type Replay struct {
+	Clock func() time.Time // the time in the recording
+	Every time.Duration    // how often to fetch
+}
+
 const (
 	tabOverview = iota
 	tabTable
@@ -68,6 +77,7 @@ type model struct {
 	held       []heldDoc // data the delay is holding back, oldest first
 
 	fetch func() (*ticker.Document, error)
+	every time.Duration // how often to fetch, if not refreshInterval's choice
 	open  func(url string) error
 
 	doc      *ticker.Document
@@ -80,12 +90,13 @@ type model struct {
 	offsets       [tabCount]int
 	newsIndex     int
 	teamNewsOnly  bool
-	playerSort    int  // index into playerSorts
-	tableIndex    int  // selected row on the table tab
-	scoresIndex   int  // selected match on the scores tab
-	fixtureIndex  int  // selected match on the fixtures tab, see ownMatches
-	categoryIndex int  // selected category on the league stats tab
-	leaguePerGame bool // whether that tab ranks clubs per game, not by total
+	playerSort    int    // index into playerSorts
+	player        string // selected squad member, see playerKey; "" for none
+	tableIndex    int    // selected row on the table tab
+	scoresIndex   int    // selected match on the scores tab
+	fixtureIndex  int    // selected match on the fixtures tab, see ownMatches
+	categoryIndex int    // selected category on the league stats tab
+	leaguePerGame bool   // whether that tab ranks clubs per game, not by total
 
 	detail       *detailView // open page over the current tab, if any
 	detailOffset int
@@ -95,11 +106,14 @@ type model struct {
 }
 
 // Run starts the interactive UI and blocks until the user quits. version is
-// shown in the bottom right corner.
-func Run(version string, fetch func() (*ticker.Document, error), alerts AlertSettings) error {
+// shown in the bottom right corner. replay is nil except to play a recording.
+func Run(version string, fetch func() (*ticker.Document, error), alerts AlertSettings, replay *Replay) error {
 	m := model{version: version, alertsOff: !alerts.On, saveAlerts: alerts.SaveOn, muted: alerts.Muted, saveMuted: alerts.SaveMuted,
 		delay: alerts.Delay, saveDelay: alerts.SaveDelay,
 		notify: notifyDesktop, fetch: fetch, open: openInBrowser, fetching: true}
+	if replay != nil {
+		clock, m.every = replay.Clock, replay.Every
+	}
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err
 }
@@ -120,6 +134,9 @@ func (m model) tick() tea.Cmd {
 }
 
 func (m model) refreshInterval() time.Duration {
+	if m.every > 0 {
+		return m.every
+	}
 	doc := m.doc
 	if len(m.held) > 0 {
 		doc = m.held[len(m.held)-1].doc
@@ -157,11 +174,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.fetching = false
 		m.err = msg.err
 		if msg.err == nil {
-			cmd := m.hold(msg.doc, time.Now())
+			cmd := m.hold(msg.doc, clock())
 			return m.clamped(), cmd
 		}
 	case releaseMsg:
-		cmd := m.release(time.Now())
+		cmd := m.release(clock())
 		return m.clamped(), cmd
 	case openedMsg:
 		if msg.err != nil {
@@ -199,7 +216,7 @@ func (m model) withDoc(doc *ticker.Document) model {
 		selected = news[m.newsIndex]
 	}
 	if m.doc == nil {
-		now := time.Now()
+		now := clock()
 		m.offsets[tabScores] = todayOffset(doc.LeagueMatches, now)
 		m.scoresIndex = firstFromToday(doc.LeagueMatches, now)
 		m.tableIndex = max(0, slices.IndexFunc(doc.Table(), func(r ticker.TableRow) bool { return r.IsTeam }))
@@ -281,7 +298,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "shift+tab", "left", "h":
 		m.tab, m.detail = (m.tab+tabCount-1)%tabCount, nil
 	case "esc", "backspace":
-		m.detail = nil
+		m.closeDetail()
+	case "c":
+		m.openTrends()
 	case "down", "j":
 		m.move(1)
 	case "up", "k":
@@ -319,9 +338,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "m":
 		m.toggleMute(m.muteTarget())
 	case "s":
-		if m.tab == tabTeamStats || (m.detail != nil && m.detail.teamID != "") {
+		if _, _, ok := m.squadPage(); ok {
 			m.playerSort = (m.playerSort + 1) % len(playerSorts)
-		} else if m.tab == tabLeagueStats {
+		} else if m.detail == nil && m.tab == tabLeagueStats {
 			m.toggleLeagueRanking()
 		}
 	case "enter", "o":
@@ -342,6 +361,10 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // openDetail opens the selected club's page from the table, or the selected
 // match's report or comparison from the scores or fixtures.
 func (m *model) openDetail() {
+	if _, _, ok := m.squadPage(); ok {
+		m.openPlayer()
+		return
+	}
 	if m.doc == nil || m.detail != nil {
 		return
 	}
@@ -372,6 +395,10 @@ func (m *model) openDetail() {
 }
 
 func (m *model) move(delta int) {
+	if _, _, ok := m.squadPage(); ok && (delta == 1 || delta == -1) {
+		m.moveInSquad(delta)
+		return
+	}
 	switch {
 	case m.detail != nil:
 		m.detailOffset += delta
@@ -432,7 +459,7 @@ func (m model) clamped() model {
 		m.offsets[tabLeagueStats] = max(0, min(m.offsets[tabLeagueStats], last))
 		return m
 	}
-	now := time.Now()
+	now := clock()
 	switch m.tab {
 	case tabTable:
 		m.tableIndex = max(0, min(m.tableIndex, len(m.doc.Table())-1))
@@ -502,11 +529,11 @@ func (m model) View() string {
 			body = m.detailLines()
 			body = body[min(m.detailOffset, len(body)):]
 		} else if m.tab == tabNews {
-			body = m.newsView(time.Now())
+			body = m.newsView(clock())
 		} else if m.tab == tabLeagueStats {
 			body = m.leagueStatsView()
 		} else {
-			body = m.tabLines(time.Now())
+			body = m.tabLines(clock())
 			body = body[min(m.offsets[m.tab], len(body)):]
 		}
 	case m.panel != nil:
@@ -558,12 +585,14 @@ func (m model) footerLine() string {
 		}
 	}
 	switch {
+	case m.detail != nil && m.detail.isTeamPage():
+		keys = "esc back · ↑↓ select · enter player · c charts · s sort squad · q quit"
 	case m.detail != nil && m.detail.teamID != "":
-		keys = "esc back · ↑↓ scroll · s sort squad · q quit"
+		keys = "esc back · ↑↓ scroll · q quit"
 	case m.detail != nil:
 		keys = "esc back · ↑↓ scroll · " + mute + "q quit"
 	case m.tab == tabTeamStats:
-		keys = "↑↓ scroll · s sort squad · r refresh · q quit"
+		keys = "↑↓ select · enter player · c charts · s sort squad · r refresh · q quit"
 	case m.tab == tabLeagueStats:
 		keys = "↑↓ category · s total/per game · PgUp/PgDn scroll · r refresh · q quit"
 	case m.tab == tabTable:
@@ -624,7 +653,7 @@ func (m model) tabLines(now time.Time) []string {
 	case tabScores:
 		lines, _, _ = leagueLines(d.LeagueMatches, w, now, m.scoresIndex)
 	case tabTeamStats:
-		lines = statsLines(d, w, m.playerSort)
+		lines, _ = statsLines(d, w, m.playerSort, m.playerIndex())
 	}
 	if len(lines) == 0 {
 		return []string{dimStyle.Render("Nothing here yet — the backend didn't send this section.")}
@@ -634,8 +663,14 @@ func (m model) tabLines(now time.Time) []string {
 
 // detailLines is the full, unscrolled content of the open detail page.
 func (m model) detailLines() []string {
-	if m.detail.teamID != "" {
-		return teamPageLines(m.doc, m.detail.teamID, m.width, m.playerSort)
+	switch {
+	case m.detail.player != "":
+		return playerLines(m.doc, m.detail.teamID, m.detail.player, m.width)
+	case m.detail.trends:
+		return trendLines(m.doc, m.detail.teamID, m.width)
+	case m.detail.teamID != "":
+		lines, _ := teamPageLines(m.doc, m.detail.teamID, m.width, m.playerSort, m.playerIndex())
+		return lines
 	}
 	if r, ok := reportFor(m.doc, *m.detail.match); ok {
 		return reportLines(*m.detail.match, r, m.width)
