@@ -22,7 +22,8 @@ var helpSections = []helpSection{
 	{"Keys", []helpEntry{
 		{"1-7, tab", "Switch tabs."},
 		{"↑ ↓, PgUp PgDn", "Select or scroll; g and G go to the top and bottom."},
-		{"enter, esc", "Open the selected match, club or story; go back."},
+		{"enter, esc", "Open the selected match, club, player or story; go back."},
+		{"c", "Team Stats or a club's page: its season in charts."},
 		{"s", "Sort the squad; on League Stats, total or per game."},
 		{"t", "News: your team's stories only, or all."},
 		{"a, d", "Alerts and stream delay."},
@@ -42,6 +43,12 @@ var helpSections = []helpSection{
 		{"Clean sheets", "Matches without conceding."},
 		{"No better or worse", "Saves, interceptions and clearances rank the most first, but have no colour: a high figure can just mean a lot of defending."},
 		{"Competitions", "Season stats count league matches only, not cups or Europe."},
+	}, false},
+	{"Players and charts", []helpEntry{
+		{"Players", "On Team Stats and the clubs' pages, ↓ scrolls to the squad and then selects a player. Only your own team's players have their latest matches and detailed figures."},
+		{"Per 90", "A player's figure for every 90 minutes played, so that substitutes compare fairly."},
+		{"Position chart", "The club's place at the end of the day of each match, worked out from results. It leaves out any points deduction."},
+		{"Goals charts", "Running totals: ● is the club's goals and ○ its expected goals. Above expected is good finishing, or luck."},
 	}, false},
 	{"Table and matches", []helpEntry{
 		{"Pl W D L", "Played, won, drawn, lost. GF and GA are goals for and against, GD the difference."},
@@ -63,7 +70,7 @@ func (m model) aboutSection() helpSection {
 		{"Your team", "Set in the backend, not here: TEAM_ID and LEAGUE in backend/.env. \"Choosing your team\" in the project's README has the steps."},
 		{"ESPN", "Scores, fixtures, results, tables, lineups, game logs, team and player stats, and news. From site.api.espn.com and sports.core.api.espn.com."},
 		{"BBC Sport", "News, from the RSS feeds at feeds.bbci.co.uk."},
-		{"Worked out here", "The live table, form, ranks, league averages, per-game figures and most percentages."},
+		{"Worked out here", "The live table, form, charts, ranks, league averages, per-game figures and most percentages."},
 		{"How fresh", "Your team's live match is checked every 15 seconds, and other league matches every minute while they're on. The table, news and your team's stats are checked every 10 minutes or so; other clubs' stats and players' minutes every hour. With no match on, the backend checks every 5 to 15 minutes."},
 	}
 	if m.doc != nil {

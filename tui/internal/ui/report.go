@@ -322,7 +322,8 @@ func (m *model) openOwnMatch() {
 			m.notice = "no report for this match"
 			return
 		}
-	} else if _, ok := m.doc.Teams[own[m.fixtureIndex].OpponentID]; !ok && m.doc.MatchReports[match.EventID].Lineups == nil {
+	} else if _, ok := m.doc.Teams[own[m.fixtureIndex].OpponentID]; !ok && m.doc.MatchReports[match.EventID].Lineups == nil &&
+		len(m.doc.HeadToHead[match.EventID]) == 0 {
 		m.notice = "no league stats for " + own[m.fixtureIndex].Opponent
 		return
 	}

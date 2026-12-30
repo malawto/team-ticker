@@ -33,7 +33,7 @@ func parseUTC(s string) (time.Time, bool) {
 
 // Render renders ticker.json as a single page of text, for pipes and `watch`.
 func Render(doc *ticker.Document) string {
-	now := time.Now()
+	now := clock()
 	sections := [][]string{
 		{banner(doc)},
 		hero(doc, now, pageWidth),
@@ -108,7 +108,7 @@ func footer(generatedAt string) string {
 		return dimStyle.Render("updated: unknown")
 	}
 
-	age := time.Since(t)
+	age := clock().Sub(t)
 	line := "updated " + roundDuration(age)
 	if age > staleAfter {
 		return warnStyle.Render(line + " — poller may be stuck")

@@ -1,0 +1,50 @@
+# Publishes the terminal client's .deb whenever main has a version, from
+# tui/main.go, that hasn't been released yet.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tui
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tui/go.mod
+          cache-dependency-path: tui/go.sum
+      - name: Check whether this version is out
+        id: version
+        run: |
+          version="$(go run . -version)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          tags="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
+          if grep -qxF "v$version" <<< "$tags"; then
+            echo "v$version is already released"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test and build
+        if: steps.version.outputs.new
+        run: |
+          go test ./...
+          ./build-deb.sh
+      - name: Release
+        if: steps.version.outputs.new
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v$VERSION" "team-ticker-view_${VERSION}_amd64.deb" \
+            --target "$GITHUB_SHA" --title "team-ticker-view $VERSION" --generate-notes

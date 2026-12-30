@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -33,24 +32,23 @@ func deref(n *int) int {
 	return *n
 }
 
-// statsLines is the team stats tab: season numbers and the squad.
-func statsLines(d *ticker.Document, width, sortBy int) []string {
-	only, name, own := leagueOnly(d), "Season", ""
+// squadHeadings is the lines above the first player in a squad section.
+const squadHeadings = 2
+
+// statsLines is the team stats tab: season numbers and the squad, with the
+// player at index selected (-1 for none) highlighted. firstPlayer is the line
+// of the first.
+func statsLines(d *ticker.Document, width, sortBy, selected int) (lines []string, firstPlayer int) {
+	only, name, own := leagueOnly(d), "Season", ownTeamID(d)
 	if d.Team != "" {
 		name = d.Team + " season"
-	}
-	for _, r := range d.Standings {
-		if r.IsTeam {
-			own = r.TeamID
-		}
 	}
 	title := name + " · " + only + playedText(d, own)
 	season := seasonBlock(d, own, d.SeasonStats, width)
 
-	return joinSections(
-		section(title, season),
-		section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(d.Players, width, sortBy)),
-	)
+	squad := section("Squad · "+only+" · sorted by "+playerSorts[sortBy].name, squadLines(d.Players, width, sortBy, selected))
+	lines = joinSections(section(title, season), squad)
+	return lines, len(lines) - len(squad) + squadHeadings
 }
 
 // leagueOnly qualifies season stats: ESPN's team and player season stats
@@ -271,15 +269,11 @@ func better(a, b ticker.StatRow) int {
 	return -1
 }
 
-func squadLines(players []ticker.Player, width, sortBy int) []string {
+func squadLines(players []ticker.Player, width, sortBy, selected int) []string {
 	if len(players) == 0 {
 		return nil
 	}
-	sorted := slices.Clone(players)
-	key := playerSorts[sortBy].key
-	slices.SortStableFunc(sorted, func(a, b ticker.Player) int {
-		return cmp.Or(cmp.Compare(key(b), key(a)), cmp.Compare(b.Appearances, a.Appearances))
-	})
+	sorted := sortedPlayers(players, sortBy)
 
 	// A squad column: header, width, and the value for one player.
 	type column struct {
@@ -330,10 +324,13 @@ func squadLines(players []ticker.Player, width, sortBy int) []string {
 		}
 	}
 	lines := []string{header}
-	for _, p := range sorted {
+	for i, p := range sorted {
 		line := padLeft(p.Jersey, 3) + "  " + padRight(p.Position, 3) + padRight(p.Name, nameWidth)
 		for _, c := range cols {
 			line += padLeft(c.value(p), c.width)
+		}
+		if i == selected {
+			line = selectedStyle.Render(line)
 		}
 		lines = append(lines, line)
 	}

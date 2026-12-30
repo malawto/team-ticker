@@ -31,6 +31,12 @@ type Document struct {
 	// Every league club by team id, and the league's average season stats.
 	Teams          map[string]TeamPage `json:"teams"`
 	LeagueAverages []StatGroup         `json:"league_averages"`
+	// More on the configured team's players, by player id.
+	PlayerPages map[string]PlayerPage `json:"player_pages"`
+	// How each club's season has gone, by team id.
+	Trends map[string]Trend `json:"trends"`
+	// The clubs' last few meetings, newest first, by upcoming match's event id.
+	HeadToHead map[string][]Meeting `json:"head_to_head"`
 
 	GeneratedAt string `json:"generated_at"`
 }
@@ -192,6 +198,7 @@ type TeamPage struct {
 // Player is one squad member's league statistics this season. Position is
 // G, D, M or F.
 type Player struct {
+	ID            string `json:"id"`
 	Name          string `json:"name"`
 	Jersey        string `json:"jersey"`
 	Position      string `json:"position"`
@@ -205,6 +212,81 @@ type Player struct {
 	YellowCards   int    `json:"yellow_cards"`
 	RedCards      int    `json:"red_cards"`
 	Saves         int    `json:"saves"`
+}
+
+// PlayerPage is a player's league season in detail, their season in each
+// competition, including for their country, and their latest matches, newest
+// first.
+type PlayerPage struct {
+	Stats        []PlayerStatGroup   `json:"stats"`
+	Competitions []PlayerCompetition `json:"competitions"`
+	Matches      []PlayerMatch       `json:"matches"`
+}
+
+type PlayerStatGroup struct {
+	Title string       `json:"title"`
+	Stats []PlayerStat `json:"stats"`
+}
+
+// PlayerStat has its rate per 90 minutes, or for a completed/attempted figure
+// the success rate; "" if unknown.
+type PlayerStat struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+	Rate  string `json:"rate"`
+}
+
+type PlayerTotals struct {
+	Goals         int `json:"goals"`
+	Assists       int `json:"assists"`
+	Shots         int `json:"shots"`
+	ShotsOnTarget int `json:"shots_on_target"`
+	YellowCards   int `json:"yellow_cards"`
+	RedCards      int `json:"red_cards"`
+	CleanSheets   int `json:"clean_sheets"`
+	Saves         int `json:"saves"`
+	GoalsConceded int `json:"goals_conceded"`
+}
+
+type PlayerCompetition struct {
+	Name   string `json:"name"`
+	Starts int    `json:"starts"`
+	PlayerTotals
+}
+
+// PlayerMatch is one match of a player's. Role is "Started" or "Sub" if they
+// played.
+type PlayerMatch struct {
+	EventID     string `json:"event_id"`
+	KickoffUTC  string `json:"kickoff_utc"`
+	Competition string `json:"competition"`
+	Opponent    string `json:"opponent"`
+	HomeAway    string `json:"home_away"`
+	Score       Score  `json:"score"`
+	Role        string `json:"role"`
+	PlayerTotals
+}
+
+// Trend has an entry per league match the club has finished, oldest first:
+// its position that night and its totals. The expected goals are per match,
+// nil if unknown, and only sent for the configured team.
+type Trend struct {
+	Positions       []int      `json:"positions"`
+	Points          []int      `json:"points"`
+	GoalsFor        []int      `json:"goals_for"`
+	GoalsAgainst    []int      `json:"goals_against"`
+	ExpectedGoals   []*float64 `json:"expected_goals"`
+	ExpectedAgainst []*float64 `json:"expected_against"`
+}
+
+// Meeting is a past match between two clubs.
+type Meeting struct {
+	KickoffUTC  string `json:"kickoff_utc"`
+	Competition string `json:"competition"`
+	Home        string `json:"home"`
+	Away        string `json:"away"`
+	HomeScore   int    `json:"home_score"`
+	AwayScore   int    `json:"away_score"`
 }
 
 type Leaders struct {

@@ -15,7 +15,16 @@ from poller import (
     POLL_INTERVAL_IDLE,
     POLL_INTERVAL_LIVE,
     POLL_INTERVAL_MATCHDAY,
+    RECORDINGS_KEPT,
     ExtrasCache,
+    MatchRecorder,
+    club_trends,
+    head_to_head,
+    match_expected_goals,
+    player_overview,
+    player_stat_groups,
+    previewed_matches,
+    season_matches,
     add_match_stats,
     _run_once_requested,
     build_sections,
@@ -1267,6 +1276,19 @@ class MatchReportTests(unittest.TestCase):
         report = match_report(_summary([_key_event("halftime")], shootoutScore=6.0))
         self.assertEqual(report["shootout"], {"home": 6, "away": 6})
 
+    def test_penalties_are_counted_from_the_log(self):
+        def penalties(events, home_taken, away_taken):
+            report = match_report(_summary(events, *(
+                {"penaltyKickGoals": 0, "penaltyKickShots": n} for n in (home_taken, away_taken))))
+            return [(r["home"], r["away"]) for r in (report or {"stats": []})["stats"]]
+        scored = _key_event("penalty---scored", "368", "Taker", scoring=True)
+        saved = _key_event("penalty---saved", "368", "Taker")
+        shootout = _key_event("penalty---scored", "364", "Taker", scoring=True, shootout=True)
+        self.assertEqual(penalties([scored, shootout], 1, 0), [("1/1 (100%)", "0/0")])
+        self.assertEqual(penalties([scored, saved], 2, 0), [("1/2 (50%)", "0/0")])
+        self.assertEqual(penalties([shootout], 0, 0), [])
+        self.assertEqual(penalties([], 1, 0), [])  # the log is behind
+
     def test_stats_without_events_and_neither(self):
         shots = {"totalShots": 5}
         self.assertEqual(match_report(_summary((), shots, shots))["events"], [])
@@ -1562,6 +1584,166 @@ class LiveLeagueMatchTests(unittest.TestCase):
         self.assertEqual(before_own(80, lineups={"home": out, "away": awaited}), 120)
         self.assertEqual(before_own(80, lineups={"home": out, "away": out}), 900)
         self.assertEqual(before_own(5, lineups={"home": out, "away": out}), 300)
+
+
+class SeasonTrendsTests(unittest.TestCase):
+    TABLE = [{"team_id": i, "team": n} for i, n in (("364", "Liverpool"), ("368", "Everton"), ("359", "Arsenal"))]
+
+    @staticmethod
+    def _match(event_id, day, home, away, score, completed=True):
+        return {"event_id": event_id, "home_id": home, "away_id": away, "home_score": score[0],
+                "away_score": score[1], "kickoff_utc": f"2026-08-{day}T15:00Z", "completed": completed,
+                "is_team": "364" in (home, away)}
+
+    def test_positions_and_totals_after_each_match(self):
+        matches = [
+            self._match("1", 15, "364", "368", (0, 1)),
+            self._match("2", 22, "359", "364", (1, 3)),
+            self._match("3", 22, "999", "364", (9, 0)),  # not in this table
+        ]
+        trends = club_trends(self.TABLE, matches, "364", {"1": {"for": 1.5, "against": 0.4}, "2": None})
+        self.assertEqual(trends["364"], {
+            # Last behind Arsenal, who hadn't played, then ahead on goals scored.
+            "positions": [3, 1], "points": [0, 3], "goals_for": [0, 3], "goals_against": [1, 2],
+            "expected_goals": [1.5, None], "expected_against": [0.4, None]})
+        self.assertEqual(trends["368"], {
+            "positions": [1], "points": [3], "goals_for": [1], "goals_against": [0]})
+        self.assertEqual(club_trends(self.TABLE, [], "364", {}), {})
+
+    def test_season_matches_joins_earlier_and_recent_months(self):
+        earlier = [self._match("1", 15, "364", "368", (0, 1)), self._match("2", 16, "364", "359", (None, None), False)]
+        recent = {"events": [{**_event("2026-12-26T15:00Z", EVERTON, LIVERPOOL, "in", (0, 1)), "id": "7"}]}
+        extras = {"earlier_matches": earlier, "league_months": [recent]}
+        self.assertEqual([m["event_id"] for m in season_matches(extras, "364")], ["1"])
+        self.assertEqual(season_matches({**extras, "earlier_matches": None}, "364"), [])
+
+    def test_match_expected_goals(self):
+        def data(**stats):
+            return {"splits": {"categories": [{"stats": [{"name": k, "value": v} for k, v in stats.items()]}]}}
+        self.assertEqual(match_expected_goals(data(expectedGoals=2.6, expectedGoalsConceded=1.3)),
+                         {"for": 2.6, "against": 1.3})
+        self.assertEqual(match_expected_goals(data()), {"for": None, "against": None})
+        self.assertIsNone(match_expected_goals(None))
+
+
+class HeadToHeadTests(unittest.TestCase):
+    def test_newest_first_without_unplayed_matches(self):
+        def event(date, status, *scores):
+            return {"date": date, "status": status, "competitionName": "League", "competitors": [
+                {"homeAway": side, "team": team, "score": score}
+                for side, team, score in zip(("home", "away"), (EVERTON, LIVERPOOL), scores)]}
+        meetings = head_to_head({"seasonseries": [
+            {"type": "season", "events": [event("2020-01-01T15:00Z", "post", "9", "9")]},
+            {"type": "head-to-head", "events": [
+                event("2025-01-01T15:00Z", "post", "0", "2"), event("2026-01-01T15:00Z", "post", "1", "1"),
+                event("2026-12-30T15:00Z", "pre", "0", "0")]}]})
+        self.assertEqual([(m["kickoff_utc"][:4], m["home"], m["home_score"], m["away_score"]) for m in meetings],
+                         [("2026", "Everton", 1, 1), ("2025", "Everton", 0, 2)])
+        self.assertEqual(head_to_head({}), [])  # cached, unlike a failure
+        self.assertIsNone(head_to_head(None))
+
+    def test_previews_only_upcoming_matches(self):
+        now = datetime(2026, 12, 26, 12, tzinfo=timezone.utc)
+        month = {"events": [
+            {**_event("2026-12-26T15:00Z", EVERTON, LIVERPOOL, "pre", (0, 0)), "id": "7"},
+            {**_event("2026-12-25T15:00Z", ARSENAL, LIVERPOOL, "post", (0, 0)), "id": "8"}]}
+        self.assertEqual(previewed_matches({"league_months": [month]}, "364", now), ["7"])
+
+
+class PlayerPageTests(unittest.TestCase):
+    def test_stat_groups(self):
+        data = {"splits": {"categories": [{"stats": [
+            {"name": name, "value": value} for name, value in
+            {"minutes": 180, "totalGoals": 3, "accuratePasses": 30, "totalPasses": 40, "saves": 0,
+             "penaltyKickGoals": 0, "penaltyKickShots": 0}.items()]}]}}
+        groups = player_stat_groups(data, goalkeeper=False)
+        self.assertEqual(groups, [
+            {"title": "Attack", "stats": [{"label": "Goals", "value": "3", "rate": "1.50"}]},
+            {"title": "Passing", "stats": [{"label": "Passes completed", "value": "30/40", "rate": "75%"}]}])
+        self.assertEqual(player_stat_groups(data, goalkeeper=True)[0]["title"], "Goalkeeping")
+        self.assertEqual(player_stat_groups(None, goalkeeper=False), [])
+
+    def test_overview(self):
+        def event(event_id, date, home_id, home, away):
+            return {"id": event_id, "gameDate": date, "team": {"id": "364"}, "homeTeamId": home_id,
+                    "homeTeamScore": home, "awayTeamScore": away, "leagueShortName": "Cup",
+                    "opponent": {"displayName": "Everton"}}
+        page = player_overview({
+            "statistics": {"names": ["starts", "totalGoals", "offsides"],
+                           "splits": [{"displayName": "2026-27 Cup", "stats": ["2", "1", "5"]}]},
+            "gameLog": {"events": {"1": event("1", "2026-12-01T15:00:00.000+00:00", "364", "2", "0"),
+                                   "2": event("2", "2026-12-08T15:00:00.000+00:00", "368", "3", "1")},
+                        "statistics": [{"names": ["appearances", "totalGoals"], "events": [
+                            {"eventId": "1", "stats": ["Started", "1"]}, {"eventId": "2", "stats": ["Sub", "0"]},
+                            {"eventId": "missing", "stats": ["Sub", "0"]}]}]}})
+        self.assertEqual(page["competitions"], [{"name": "2026-27 Cup", "starts": 2, "goals": 1}])
+        self.assertEqual(
+            [(m["event_id"], m["home_away"], m["score"], m["role"], m["goals"]) for m in page["matches"]],
+            [("2", "away", {"team": 1, "opponent": 3}, "Sub", 0),
+             ("1", "home", {"team": 2, "opponent": 0}, "Started", 1)])
+        self.assertEqual(player_overview({}), {"competitions": [], "matches": []})
+        self.assertIsNone(player_overview(None))
+
+
+class MatchRecorderTests(unittest.TestCase):
+    KICKOFF = datetime(2026, 12, 30, 20, 15, tzinfo=timezone.utc)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = os.path.join(directory.name, "recordings")
+        self.recorder = MatchRecorder(self.path)
+
+    def _record(self, minutes, mode="live", recorder=None, **sections):
+        now = self.KICKOFF + timedelta(minutes=minutes)
+        document = {"mode": mode, "generated_at": now.isoformat(), "table": [1, 2], **sections}
+        if mode == "live":
+            document["live"] = {"event_id": "77"}
+        (recorder or self.recorder).record(document, now)
+
+    def _lines(self):
+        with open(os.path.join(self.path, "2026-12-30-77.jsonl"), encoding="utf-8") as f:
+            return [json.loads(line) for line in f.read().split("\n") if line]
+
+    def test_records_changes_from_lineups_until_after_the_match(self):
+        fixtures = [{"event_id": "77", "kickoff_utc": "2026-12-30T20:15Z"}]
+        self._record(-120, "matchday", fixtures=fixtures)
+        self.assertFalse(os.path.exists(self.path))
+        self._record(-90, "matchday", fixtures=fixtures)
+        self._record(1, fixtures=[], match_reports={"77": {"a": 1}, "78": {}})
+        self._record(2, fixtures=[], match_reports={"77": {"a": 2}, "78": {}})
+        self._record(3, "idle", fixtures=[])  # dropped out by mistake
+        self._record(64, "idle")  # over an hour since it was on
+        lines = self._lines()
+        self.assertEqual([line.get("full") for line in lines], [True, None, None, None])
+        self.assertEqual(lines[0]["set"]["table"], [1, 2])
+        self.assertEqual(sorted(lines[2]["set"]), ["generated_at", "match_reports/77"])
+        self.assertEqual(lines[3]["drop"], ["live", "match_reports/77", "match_reports/78"])
+
+    def test_starts_afresh_after_a_restart(self):
+        self._record(1)
+        with open(os.path.join(self.path, "2026-12-30-77.jsonl"), "a", encoding="utf-8") as f:
+            f.write('{"at":"2026-')  # the power went
+        self._record(60 * 5, recorder=MatchRecorder(self.path))  # another UTC day
+        with open(os.path.join(self.path, "2026-12-30-77.jsonl"), encoding="utf-8") as f:
+            last = f.read().split("\n")[-2]
+        self.assertTrue(json.loads(last)["full"])
+
+    def test_deletes_only_the_oldest_recordings(self):
+        os.makedirs(self.path)
+        for day in range(1, RECORDINGS_KEPT + 3):
+            open(os.path.join(self.path, f"2026-11-{day:02}-{day}.jsonl"), "w").close()
+        open(os.path.join(self.path, "notes.txt"), "w").close()
+        self._record(1)
+        names = sorted(os.listdir(self.path))
+        self.assertEqual(len(names), RECORDINGS_KEPT + 1)
+        self.assertEqual((names[0], names[-2:]), ("2026-11-04-4.jsonl", ["2026-12-30-77.jsonl", "notes.txt"]))
+
+    def test_a_failure_does_not_stop_the_poller(self):
+        with mock.patch("builtins.open", side_effect=OSError("disk full")):
+            self._record(1)
+        self._record(2)
+        self.assertTrue(self._lines()[0]["full"])
 
 
 if __name__ == "__main__":

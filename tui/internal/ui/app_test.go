@@ -149,11 +149,11 @@ func TestTeamPageLines_Matches(t *testing.T) {
 		t.Fatalf("missing %q:\n%s", text, ansi.Strip(strings.Join(lines, "\n")))
 		return -1
 	}
-	wide := teamPageLines(doc, "101", 160, 0)
+	wide := clubPage(doc, "101", 160)
 	if find(wide, "Squad ·") != find(wide, "Last 1 · all competitions") {
 		t.Error("matches aren't beside the squad in a wide window")
 	}
-	narrow := teamPageLines(doc, "101", 80, 0)
+	narrow := clubPage(doc, "101", 80)
 	if find(narrow, "Next 1 · all competitions") >= find(narrow, "Squad ·") {
 		t.Error("matches aren't above the squad in a narrow window")
 	}
@@ -163,7 +163,7 @@ func TestTeamPageLines_Matches(t *testing.T) {
 	}
 
 	// An older backend sends no matches.
-	for _, line := range teamPageLines(testDoc(), "101", 160, 0) {
+	for _, line := range clubPage(testDoc(), "101", 160) {
 		if strings.Contains(line, "all competitions") {
 			t.Errorf("heading without matches: %q", ansi.Strip(line))
 		}
@@ -391,6 +391,11 @@ func TestMatchStatLines(t *testing.T) {
 
 func ptr(n int) *int { return &n }
 
+func clubPage(d *ticker.Document, teamID string, width int) []string {
+	lines, _ := teamPageLines(d, teamID, width, 0, -1)
+	return lines
+}
+
 func TestLeagueLines_BoxesToday(t *testing.T) {
 	matches := testDoc().LeagueMatches
 	second, _ := parseUTC(matches[1].KickoffUTC)
@@ -496,7 +501,7 @@ func TestCompletionPercentages(t *testing.T) {
 	doc.Teams["364"] = ticker.TeamPage{Name: "Liverpool", Abbreviation: "LIV", SeasonStats: group("74/333", 22.222)}
 	doc.Teams["101"] = ticker.TeamPage{Name: "Team 1", Abbreviation: "TM1", SeasonStats: group("65/250", 26)}
 	doc.LeagueAverages = group("66/277", 23.655)
-	page := strings.Join(teamPageLines(doc, "364", 100, 0), "\n")
+	page := strings.Join(clubPage(doc, "364", 100), "\n")
 	for _, want := range []string{"74/333 (22%)", "2nd", "24%"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("team page lacks %q:\n%s", want, page)
@@ -584,7 +589,7 @@ func TestApp_LeagueStatsByTotalOrPerGame(t *testing.T) {
 	}
 	// Club pages and Team Stats rank by total too.
 	for id, want := range map[string]string{"364": "1st", "101": "2nd"} {
-		for _, line := range teamPageLines(doc, id, 100, 0) {
+		for _, line := range clubPage(doc, id, 100) {
 			if line = ansi.Strip(line); strings.HasPrefix(line, "Shots ") && !strings.Contains(line, want) {
 				t.Errorf("club %s: want %s in %q", id, want, line)
 			}
@@ -792,7 +797,7 @@ func TestApp_MatchesPlayed(t *testing.T) {
 	if view := ansi.Strip(m.View()); !strings.Contains(view, "Liverpool season · English Premier League only · 17 matches played") {
 		t.Errorf("team stats:\n%s", view)
 	}
-	if page := ansi.Strip(strings.Join(teamPageLines(doc, "101", 100, 0), "\n")); !strings.Contains(page, "only · 16 matches played") {
+	if page := ansi.Strip(strings.Join(clubPage(doc, "101", 100), "\n")); !strings.Contains(page, "only · 16 matches played") {
 		t.Errorf("club page:\n%s", page)
 	}
 	m = send(m, key("7"), key("j"), key("j"))

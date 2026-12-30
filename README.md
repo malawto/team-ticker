@@ -91,6 +91,7 @@ Set via `backend/.env` (copy from `backend/.env.example`):
 | `LEAGUE` | No | `eng.1` | ESPN's league code. See [Choosing your team](#choosing-your-team). |
 | `LOCAL_TZ` | No | `UTC` | IANA timezone name (e.g. `America/New_York`) `matchday` is judged against — a fixture is `matchday` when its kickoff falls on today's calendar date *in this timezone*, not UTC's. |
 | `BBC_TEAM_SLUG` | No | `liverpool` if `TEAM_ID` is `364`, else unset | Your team's slug in BBC Sport URLs (`.../football/teams/<slug>`). Adds its BBC team feed to the news. |
+| `RECORD_MATCHES` | No | `true` | Records each of the team's matches, see [Recording and replaying matches](#recording-and-replaying-matches). `false` turns it off. |
 | `PUID` / `PGID` | No | `1000` / `1000` | UID/GID the container runs as — must match the host user that owns the bind-mounted `data/` directory. Check with `id <your-user>`. |
 | `TICKER_JSON_PATH` | No (container-internal) | `/data/ticker.json` | Set in the Dockerfile, not `.env` — where `ticker.json` is written inside the container. Only relevant if you change the Dockerfile/compose volume layout. |
 | `KUMA_PUSH_URL` | No | unset | Push-monitor URL (Uptime Kuma or compatible). See **Monitoring** below. |
@@ -171,6 +172,15 @@ knowledge:
 - **Standings leave out matches in progress**, and may take a while to include
   finished ones. For the live table the poller compares each club's games played
   with how many of its matches have started, so none is counted twice.
+- **Expected goals per match** are only in
+  `.../events/<id>/competitions/<id>/competitors/<team>/statistics` on the
+  core host; the match summary leaves them out. Fetched for the team's own
+  league matches, a request each, daily once settled.
+- **A player's latest matches and season by competition** come from
+  `site.web.api.espn.com/apis/common/v3/.../athletes/<id>/overview`, about
+  200 KB per player, so only for the configured team's.
+- **Past meetings of two clubs** are the `seasonseries` of an upcoming match's
+  summary, fetched daily for every match on the Fixtures and Scores tabs.
 - **Lineups are in the match summary's `rosters`**, which is there but has no
   players until they're announced.
 - **Own goals are credited to the team they count for**, while the player
@@ -312,6 +322,17 @@ stat's `ahead` is the side with the better figure. Matches about to start are th
 too once a lineup is out; `lineups` is `null` until then, and has `formation`,
 `starters` and `bench` for `home` and `away`. The file is written as compact JSON.
 
+`player_pages` has more on the configured team's players, by the `id` in
+`players`: `stats` (league season; `rate` is per 90 minutes or a success rate),
+`competitions` and `matches` (the latest, newest first). `trends` has lists per
+club, by team id, with an entry for each league match finished: `positions`
+(at the end of that day), running totals `points`, `goals_for` and
+`goals_against`, and for the configured team `expected_goals` and
+`expected_against` in each match. They're worked out from results, so they
+leave out points deductions, and are empty for leagues with more than one
+table. `head_to_head` has the clubs' last meetings by upcoming match's
+`event_id`.
+
 `mode` is `"live"` or `"matchday"` instead, with a differently-shaped
 top-level key to match:
 
@@ -346,11 +367,11 @@ running backend and refreshes itself every minute.
 | Tab | Shows |
 |---|---|
 | 1 Overview | Current or next match, table, fixtures, results, top news |
-| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones. While league matches are on it's the table as it stands: `●` marks the teams playing, `▲`/`▼` places gained and lost. `enter` opens the selected club's season stats with league ranks and averages, its squad, and its last five and next five matches in all competitions (right of the squad, or above it in a window narrower than about 125) |
+| 2 Table | Full table with W/D/L, goals, form, and qualification/relegation zones. While league matches are on it's the table as it stands: `●` marks the teams playing, `▲`/`▼` places gained and lost. `enter` opens the selected club's season stats with league ranks and averages, its squad, and its last five and next five matches in all competitions (right of the squad, or above it in a window narrower than about 125); from there, players and charts open as on Team Stats |
 | 3 News | ESPN and BBC stories, newest first, with summaries; `★` marks team news |
 | 4 Fixtures | The team's upcoming matches and results in all competitions; `enter` opens the same match pages as Scores (upcoming matches need a league opponent) |
-| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a started one's game log, updating while it's on (goals with running score, cards, substitutions) and match stats (the better figure in green), with the lineups; otherwise the two clubs' season stats side by side with the league average, and the lineups once they're out, about an hour before kick-off |
-| 6 Team Stats | Matches played, and team season stats with each figure's league rank by season total (or percentage) and the league average per game (green better, red worse), and the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined) |
+| 5 Scores | League matches from the last 8 days and next 10, opening at today, which is boxed (empty when there are no matches); `enter` opens the selected match: a started one's game log, updating while it's on (goals with running score, cards, substitutions) and match stats (the better figure in green), with the lineups; otherwise both clubs' last five results, their last meetings, and their season stats side by side with the league average, and the lineups once they're out, about an hour before kick-off |
+| 6 Team Stats | Matches played, and team season stats with each figure's league rank by season total (or percentage) and the league average per game (green better, red worse), and the squad's league stats including minutes (`s` changes the sort; the sorted column's header is underlined). `↓` scrolls to the squad and then selects a player, and `enter` opens their page: latest matches, season by competition, and detailed league figures per 90 minutes (just the basics for other clubs' players). `c` charts the season match by match: position, points against the leaders', and goals for and against with expected goals |
 | 7 League Stats | The league's top scorers and assists, and every club ranked by any team stat (goals, fouls, foul differential, ...), with its matches played (`Pl`): `↑`/`↓` pick a category, `s` switches between ranking by season total (the default) and per game, `PgUp`/`PgDn` scroll the ranking. Percentages and completion rates are always ranked by percentage |
 
 During and after a match, Overview also shows both teams' match stats
@@ -387,9 +408,21 @@ half a minute (kick-offs a little more), on top of ESPN's own delay. In Table, F
 
 ### Installing
 
-Requires Go 1.24+ to build.
+#### Option 1: download the `.deb` (Debian or Ubuntu, amd64)
 
-#### Option 1: build and run directly
+Get the latest from [Releases](https://github.com/malawto/team-ticker/releases/latest),
+then install it, with the version you downloaded:
+
+```sh
+sudo apt install ./team-ticker-view_0.19.0_amd64.deb
+```
+
+GitHub builds and releases one whenever `main` gets a new `version` in
+`tui/main.go`.
+
+#### Option 2: build and run directly
+
+Requires Go 1.24+, as does option 3.
 
 ```sh
 cd tui
@@ -398,12 +431,12 @@ go build -o team-ticker-view .
 ./team-ticker-view                                               # ...then just run it
 ```
 
-#### Option 2: build a `.deb` package (system-wide)
+#### Option 3: build a `.deb` package (system-wide)
 
 ```sh
 cd tui
 ./build-deb.sh
-sudo apt install ./team-ticker-view_0.4.0_amd64.deb
+sudo apt install "./team-ticker-view_$(./team-ticker-view -version)_amd64.deb"
 ```
 
 Installs `team-ticker-view` to `/usr/bin` for all users on the machine.
@@ -442,6 +475,25 @@ sudo systemctl restart systemd-resolved      # flush-caches alone did not clear
                                               # restart did.
 resolvectl query lfc-ticker.home             # should now return an address
 ```
+
+### Recording and replaying matches
+
+The backend records every `ticker.json` it writes during each of the team's
+matches, from 90 minutes before kick-off until an hour after it, to
+`data/recordings/<date>-<event id>.jsonl`. The last 10 are kept. Copy one over
+and play it back:
+
+```sh
+team-ticker-view -replay 2026-12-30-401879194.jsonl            # 10 times the speed
+team-ticker-view -replay <file> -speed 60 -from 1h30m          # from about kick-off
+team-ticker-view -replay <file> -from 2h -once                 # one page
+```
+
+A replay sends alerts as the match did. It ignores your saved delay and muted
+matches, and changes nothing you've saved. Each line of the file has only what
+changed since the one before; `ticker.OpenRecording` reads them, in tests too.
+A recording holds what the backend wrote, not ESPN's responses, so it shows
+that the backend got something wrong but can't rerun it.
 
 ### Development
 

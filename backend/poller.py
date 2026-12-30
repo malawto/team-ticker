@@ -114,6 +114,17 @@ ATHLETE_STATS_URL_TEMPLATE = (
     "https://sports.core.api.espn.com/v2/sports/soccer/leagues/{league}/"
     "seasons/{year}/types/{season_type}/athletes/{athlete_id}/statistics"
 )
+# A player's latest matches and season by competition.
+ATHLETE_OVERVIEW_URL_TEMPLATE = (
+    "https://site.web.api.espn.com/apis/common/v3/sports/soccer/{league}/"
+    "athletes/{athlete_id}/overview"
+)
+# One club's statistics from one match: the only source of expected goals
+# per match, which the match summary leaves out.
+MATCH_TEAM_STATS_URL_TEMPLATE = (
+    "https://sports.core.api.espn.com/v2/sports/soccer/leagues/{league}/"
+    "events/{event_id}/competitions/{event_id}/competitors/{team_id}/statistics"
+)
 ATHLETE_STATS_TTL_SECONDS = 60 * 60
 # Every other club's season stats, squad and matches, for the drill-downs and
 # league averages: about 80 requests, so refreshed hourly like the per-player
@@ -129,6 +140,10 @@ MATCH_REPORT_SETTLES_AFTER = timedelta(hours=6)  # from kickoff
 LINEUP_WINDOW = timedelta(minutes=90)
 POLL_INTERVAL_LINEUPS = 120
 LEADERS_LIMIT = 10
+# Past meetings of two clubs hardly ever change.
+HEAD_TO_HEAD_TTL_SECONDS = 24 * 60 * 60
+# A match's expected goals can come late or be corrected for a day or two.
+MATCH_XG_SETTLES_AFTER = timedelta(days=2)
 
 # League-wide matches come from the scoreboard one month at a time: ESPN
 # rejects multi-day `dates=YYYYMMDD-YYYYMMDD` ranges with a 400, but
@@ -211,6 +226,14 @@ POLL_INTERVAL_BY_MODE = {
 INITIAL_BACKOFF_SECONDS = 10
 MAX_BACKOFF_SECONDS = POLL_INTERVAL_IDLE
 
+# Recordings of the team's matches, in a directory beside ticker.json. Each is
+# around 10 to 20 MB; the oldest are deleted.
+RECORDINGS_DIR = "recordings"
+RECORDINGS_KEPT = 10
+# Recording goes on this long after the match was last seen on, which also
+# covers it dropping out of the document for a while by mistake.
+RECORD_AFTER = timedelta(hours=1)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
@@ -233,6 +256,7 @@ class Config:
     kuma_push_url: Optional[str]
     local_tz: ZoneInfo
     bbc_team_slug: Optional[str] = None
+    record_matches: bool = True
 
 
 def load_config() -> Config:
@@ -293,6 +317,8 @@ def load_config() -> Config:
         kuma_push_url=os.environ.get("KUMA_PUSH_URL", "").strip() or None,
         local_tz=local_tz,
         bbc_team_slug=bbc_team_slug or None,
+        record_matches=os.environ.get("RECORD_MATCHES", "").strip().lower()
+        not in ("0", "false", "no"),
     )
 
 
@@ -522,6 +548,10 @@ def fetch_extras(
         "team_matches": {},
         "match_reports": {},
         "completed_earlier": None,
+        "earlier_matches": None,
+        "match_xg": {},
+        "head_to_head": {},
+        "athlete_overviews": {},
         "league_months": [
             cache.get(
                 f"league_{month}",
@@ -534,11 +564,11 @@ def fetch_extras(
     }
     earlier = earlier_season_months(extras["standings"], now)
     if earlier is not None:
-        # Only the counts are cached, not months of raw scoreboards.
-        counts = [
+        # Normalized, so that the cache doesn't hold months of raw scoreboards.
+        months = [
             cache.get(
-                f"completed_{month}",
-                lambda month=month: completed_counts(
+                f"matches_{month}",
+                lambda month=month: month_matches(
                     fetch_json(session, config.scoreboard_url, params={"dates": month}),
                     config.team_id,
                 ),
@@ -546,8 +576,9 @@ def fetch_extras(
             )
             for month in earlier
         ]
-        if None not in counts:
-            extras["completed_earlier"] = dict(sum(map(Counter, counts), Counter()))
+        if None not in months:
+            extras["earlier_matches"] = sum(months, [])
+            extras["completed_earlier"] = dict(_completed(extras["earlier_matches"]))
     season = season_of(extras["standings"])
     if season:
         season_stats_url = SEASON_STATS_URL_TEMPLATE.format(
@@ -599,6 +630,15 @@ def fetch_extras(
                 lambda url=athlete_url: fetch_json(session, url),
                 ttl=ATHLETE_STATS_TTL_SECONDS,
             )
+            overview_url = ATHLETE_OVERVIEW_URL_TEMPLATE.format(
+                league=config.league, athlete_id=athlete_id
+            )
+            # Condensed, as a raw one is about 200 KB.
+            extras["athlete_overviews"][athlete_id] = cache.get(
+                f"athlete_overview_{athlete_id}",
+                lambda url=overview_url: player_overview(fetch_json(session, url)),
+                ttl=ATHLETE_STATS_TTL_SECONDS,
+            )
     if config.bbc_team_slug:
         team_feed = BBC_TEAM_FEED_URL_TEMPLATE.format(slug=config.bbc_team_slug)
         extras["bbc_team_news"] = cache.get(
@@ -634,6 +674,32 @@ def fetch_extras(
             ttl=LIVE_TTL_SECONDS if live
             else MATCH_REPORT_TTL_SECONDS if settled
             else EXTRAS_TTL_SECONDS,
+        )
+    for event_id in previewed_matches(extras, config.team_id, now):
+        extras["head_to_head"][event_id] = cache.get(
+            f"head_to_head_{event_id}",
+            lambda event_id=event_id: head_to_head(
+                fetch_json(
+                    session,
+                    SUMMARY_URL_TEMPLATE.format(league="all"),
+                    params={"event": event_id},
+                )
+            ),
+            ttl=HEAD_TO_HEAD_TTL_SECONDS,
+            max_stale=3 * HEAD_TO_HEAD_TTL_SECONDS,
+        )
+    for match in season_matches(extras, config.team_id):
+        if not match["is_team"] or not match["event_id"].isdigit():
+            continue
+        xg_url = MATCH_TEAM_STATS_URL_TEMPLATE.format(
+            league=config.league, event_id=match["event_id"], team_id=config.team_id
+        )
+        settled = now - _parse_utc(match["kickoff_utc"]) > MATCH_XG_SETTLES_AFTER
+        extras["match_xg"][match["event_id"]] = cache.get(
+            f"match_xg_{match['event_id']}",
+            lambda url=xg_url: match_expected_goals(fetch_json(session, url)),
+            ttl=COMPLETED_TTL_SECONDS if settled else OTHER_TEAMS_TTL_SECONDS,
+            max_stale=3 * COMPLETED_TTL_SECONDS,
         )
     return extras
 
@@ -1023,12 +1089,9 @@ def team_events(scoreboard_data: Optional[dict], team_id: str) -> dict:
     }
 
 
-def completed_counts(scoreboard_data: Optional[dict], team_id: str) -> Optional[dict]:
-    """How many matches each team id completed in a scoreboard response; None
-    if there isn't one."""
-    if scoreboard_data is None:
-        return None
-    return dict(_completed(league_matches([scoreboard_data], team_id)))
+def month_matches(scoreboard_data: Optional[dict], team_id: str) -> Optional[list[dict]]:
+    """The matches in a scoreboard response; None if there isn't one."""
+    return None if scoreboard_data is None else league_matches([scoreboard_data], team_id)
 
 
 def _completed(matches: list[dict]) -> Counter:
@@ -1125,6 +1188,89 @@ def form_by_team_id(matches: list[dict], length: int = FORM_LENGTH) -> dict[str,
         form[match["home_id"]] = form.get(match["home_id"], "") + home_result
         form[match["away_id"]] = form.get(match["away_id"], "") + away_result
     return {team: results[-length:] for team, results in form.items()}
+
+
+def season_matches(extras: dict, team_id: str) -> list[dict]:
+    """The season's finished league matches, oldest first; [] if the earlier
+    ones are unknown."""
+    if extras.get("earlier_matches") is None:
+        return []
+    recent = league_matches(extras.get("league_months") or [], team_id)
+    matches = {match["event_id"]: match for match in extras["earlier_matches"] + recent}
+    return sorted(
+        (
+            match
+            for match in matches.values()
+            if match["completed"] and None not in (match["home_score"], match["away_score"])
+        ),
+        key=lambda match: _parse_utc(match["kickoff_utc"]),
+    )
+
+
+def match_expected_goals(data: Optional[dict]) -> Optional[dict]:
+    """A club's expected goals for and against in one match, each None if
+    ESPN doesn't have it (yet); None if the fetch failed."""
+    if data is None:
+        return None
+    stats = season_values(data)
+    return {"for": stats.get("expectedGoals"), "against": stats.get("expectedGoalsConceded")}
+
+
+def club_trends(
+    table: list[dict], matches: list[dict], team_id: str, match_xg: dict[str, Optional[dict]]
+) -> dict[str, dict]:
+    """How each club's season has gone: lists with an entry per league match
+    it has finished, oldest first.
+
+    `positions` is its place at the end of the day of the match, and `points`,
+    `goals_for` and `goals_against` its totals after it. They're worked out
+    from results, so any points deduction is missing, and clubs level on goals
+    scored too are in alphabetical order. The configured team also has
+    `expected_goals` and `expected_against` for each match, null if unknown.
+    """
+    totals = {
+        row["team_id"]: {"points": 0, "goals_for": 0, "goals_against": 0, "name": row["team"]}
+        for row in table
+    }
+    trends: dict[str, dict] = {
+        club: {"positions": [], "points": [], "goals_for": [], "goals_against": []}
+        for club in totals
+    }
+    days: dict[Any, list[dict]] = {}
+    for match in matches:
+        if match["home_id"] in totals and match["away_id"] in totals:
+            day = _parse_utc(match["kickoff_utc"]).astimezone(SCOREBOARD_TZ).date()
+            days.setdefault(day, []).append(match)
+
+    for day in sorted(days):
+        played = []
+        for match in days[day]:
+            for side, other in (("home", "away"), ("away", "home")):
+                club = match[f"{side}_id"]
+                scored, conceded = match[f"{side}_score"], match[f"{other}_score"]
+                total = totals[club]
+                total["points"] += 3 if scored > conceded else scored == conceded
+                total["goals_for"] += scored
+                total["goals_against"] += conceded
+                for key in ("points", "goals_for", "goals_against"):
+                    trends[club][key].append(total[key])
+                played.append(club)
+                if club == str(team_id):
+                    xg = match_xg.get(match["event_id"]) or {}
+                    trends[club].setdefault("expected_goals", []).append(xg.get("for"))
+                    trends[club].setdefault("expected_against", []).append(xg.get("against"))
+        order = sorted(
+            totals,
+            key=lambda club: (
+                -totals[club]["points"],
+                totals[club]["goals_against"] - totals[club]["goals_for"],
+                -totals[club]["goals_for"],
+                totals[club]["name"],
+            ),
+        )
+        for club in played:
+            trends[club]["positions"].append(order.index(club) + 1)
+    return {club: trend for club, trend in trends.items() if trend["points"]}
 
 
 def league_scores(matches: list[dict], now: datetime) -> list[dict]:
@@ -1554,6 +1700,7 @@ def players_from_roster(
             continue
         players.append(
             {
+                "id": str(athlete.get("id", "")),
                 "name": _clean(athlete.get("displayName")) or "Unknown",
                 "jersey": _clean(athlete.get("jersey")),
                 # G, D, M or F
@@ -1574,6 +1721,152 @@ def players_from_roster(
         )
     players.sort(key=lambda player: (-player["appearances"], player["name"]))
     return players
+
+
+# (title, [(label, stat, total or None)]); see player_stat_groups.
+PLAYER_STAT_GROUPS = [
+    ("Goalkeeping", [
+        ("Saves", "saves", None),
+        ("Goals conceded", "goalsConceded", None),
+        ("Clean sheets", "cleanSheet", None),
+        ("Penalties saved", "penaltyKicksSaved", "penaltyKicksFaced"),
+        ("Crosses caught", "crossesCaught", None),
+        ("Punches", "punches", None),
+    ]),
+    ("Attack", [
+        ("Goals", "totalGoals", None),
+        ("Shots", "totalShots", None),
+        ("Shots on target", "shotsOnTarget", None),
+        ("Hit the woodwork", "shotsOnPost", None),
+        ("Big chances missed", "bigChanceMissed", None),
+        ("Penalties scored", "penaltyKickGoals", "penaltyKickShots"),
+        ("Touches in the box", "touchesInOppBox", None),
+        ("Offsides", "offsides", None),
+    ]),
+    ("Passing", [
+        ("Assists", "goalAssists", None),
+        ("Chances created", "shotAssists", None),
+        ("Big chances created", "bigChanceCreated", None),
+        ("Passes completed", "accuratePasses", "totalPasses"),
+        ("Crosses completed", "accurateCrosses", "totalCrosses"),
+        ("Long balls completed", "accurateLongBalls", "totalLongBalls"),
+        ("Progressive carries", "progressiveCarries", None),
+    ]),
+    ("Defence and discipline", [
+        ("Tackles won", "effectiveTackles", "totalTackles"),
+        ("Duels won", "duelsWon", "duels"),
+        ("Interceptions", "interceptions", None),
+        ("Clearances", "totalClearance", None),
+        ("Recoveries", "recoveries", None),
+        ("Fouls committed", "foulsCommitted", None),
+        ("Fouls won", "foulsSuffered", None),
+    ]),
+]
+
+
+def player_stat_groups(athlete_data: Optional[dict], goalkeeper: bool) -> list[dict]:
+    """A player's league season in more detail than the squad list. `rate` is
+    per 90 minutes, or the success rate of a completed/attempted figure."""
+    stats = season_values(athlete_data)
+    minutes = stats.get("minutes") or 0
+    groups = []
+    for title, rows in PLAYER_STAT_GROUPS:
+        if title == "Goalkeeping" and not goalkeeper:
+            continue
+        shown = []
+        for label, key, total in rows:
+            if key not in stats or (total and not stats.get(total)):
+                continue  # including no penalties taken, say
+            if total:
+                value = f"{_count(stats[key])}/{_count(stats[total])}"
+                rate = _percent(stats[key], stats[total])
+            else:
+                value = _count(stats[key])
+                rate = f"{90 * stats[key] / minutes:.2f}" if minutes else ""
+            shown.append({"label": label, "value": value, "rate": rate})
+        if shown:
+            groups.append({"title": title, "stats": shown})
+    return groups
+
+
+# Our names for the statistics in a player's overview.
+PLAYER_LOG_STATS = {
+    "starts": "starts", "totalGoals": "goals", "goalAssists": "assists",
+    "totalShots": "shots", "shotsOnTarget": "shots_on_target",
+    "yellowCards": "yellow_cards", "redCards": "red_cards",
+    "cleanSheet": "clean_sheets", "saves": "saves", "goalsConceded": "goals_conceded",
+}
+
+
+def player_overview(data: Optional[dict]) -> Optional[dict]:
+    """A player's season by competition, including for their country, and
+    latest matches, newest first; None if the fetch failed."""
+    if data is None:
+        return None
+
+    def named(names: Any, values: Any) -> dict[str, int]:
+        return {
+            PLAYER_LOG_STATS[name]: _safe_int(value) or 0
+            for name, value in zip(names or [], values or [])
+            if name in PLAYER_LOG_STATS
+        }
+
+    statistics = data.get("statistics") or {}
+    competitions = [
+        {
+            "name": _clean(split.get("displayName")),
+            **named(statistics.get("names"), split.get("stats")),
+        }
+        for split in statistics.get("splits") or []
+    ]
+
+    log_data = data.get("gameLog") or {}
+    events = log_data.get("events") or {}
+    if isinstance(events, list):
+        events = {str(event.get("id", "")): event for event in events}
+    matches = []
+    for table in log_data.get("statistics") or []:
+        for entry in table.get("events") or []:
+            event = events.get(str(entry.get("eventId", ""))) or {}
+            if _parse_utc(event.get("gameDate")) is None:
+                continue
+            at_home = str((event.get("team") or {}).get("id", "")) == str(
+                event.get("homeTeamId", "")
+            )
+            home, away = _safe_int(event.get("homeTeamScore")), _safe_int(event.get("awayTeamScore"))
+            stats = dict(zip(table.get("names") or [], entry.get("stats") or []))
+            matches.append(
+                {
+                    "event_id": str(event.get("id") or ""),
+                    "kickoff_utc": _iso_z(_parse_utc(event["gameDate"])),
+                    "competition": event.get("leagueShortName") or event.get("leagueName") or "",
+                    "opponent": _clean((event.get("opponent") or {}).get("displayName")),
+                    "home_away": "home" if at_home else "away",
+                    "score": {"team": home if at_home else away,
+                              "opponent": away if at_home else home},
+                    # "Started" or "Sub"; anything else means they didn't play.
+                    "role": str(stats.get("appearances") or ""),
+                    **named(table.get("names"), entry.get("stats")),
+                }
+            )
+    matches.sort(key=lambda match: _parse_utc(match["kickoff_utc"]), reverse=True)
+    return {"competitions": competitions, "matches": matches}
+
+
+def player_pages(players: list[dict], athlete_stats: dict, overviews: dict) -> dict[str, dict]:
+    """What there is to say about each of the team's players beyond the squad
+    list, by player id."""
+    pages = {}
+    for player in players:
+        page = {
+            "stats": player_stat_groups(
+                athlete_stats.get(player["id"]), player["position"] == "G"
+            ),
+            **(overviews.get(player["id"]) or {"competitions": [], "matches": []}),
+        }
+        if any(page.values()):
+            pages[player["id"]] = page
+    return pages
 
 
 def league_leaders(
@@ -1710,6 +2003,49 @@ def reported_matches(extras: dict, team_id: str, now: datetime) -> dict[str, dic
     }
 
 
+def previewed_matches(extras: dict, team_id: str, now: datetime) -> list[str]:
+    """Event ids of the upcoming matches the document lists: the team's
+    fixtures and the league's."""
+    upcoming = upcoming_fixtures(extras.get("fixtures"), team_id, now) + [
+        match
+        for match in league_scores(
+            league_matches(extras.get("league_months") or [], team_id), now
+        )
+        if match["state"] == "pre"
+    ]
+    return sorted({match["event_id"] for match in upcoming if match["event_id"].isdigit()})
+
+
+def head_to_head(summary: Optional[dict]) -> Optional[list[dict]]:
+    """The two clubs' last few meetings, newest first, from the summary of an
+    upcoming match; None if the fetch failed."""
+    if summary is None:
+        return None
+    meetings = []
+    for series in summary.get("seasonseries") or []:
+        if series.get("type") != "head-to-head":
+            continue
+        for event in series.get("events") or []:
+            sides = {side.get("homeAway"): side for side in event.get("competitors") or []}
+            home, away = sides.get("home"), sides.get("away")
+            if event.get("status") != "post" or _parse_utc(event.get("date")) is None:
+                continue
+            if None in (_score(home), _score(away)):
+                continue
+            meetings.append(
+                {
+                    "kickoff_utc": event["date"],
+                    "competition": event.get("competitionName") or "",
+                    "home": _team_name(home),
+                    "away": _team_name(away),
+                    "home_score": _score(home),
+                    "away_score": _score(away),
+                }
+            )
+    meetings.sort(key=lambda match: _parse_utc(match["kickoff_utc"]), reverse=True)
+    return meetings
+
+
 # (label, how, stat, total, which way is better); see report_stats.
 REPORT_STAT_ROWS = [
     ("Possession", "percent", "possessionPct", None, "high"),
@@ -1805,6 +2141,21 @@ def report_events(key_events: Any, sides: dict[str, str]) -> list[dict]:
     return events
 
 
+def logged_penalties(stats: dict[str, float], events: list[dict], side: str) -> dict[str, float]:
+    """A side's match statistics with penalties counted from the match log:
+    ESPN's penaltyKickGoals for a single match is always 0, scored or not.
+    Without them if the log hasn't caught up with the penalties taken."""
+    kinds = [event["kind"] for event in events if event["side"] == side]
+    scored = kinds.count("penalty")
+    taken = scored + kinds.count("penalty_saved") + kinds.count("penalty_missed")
+    stats = dict(stats)
+    espn_taken = stats.pop("penaltyKickShots", None)
+    stats.pop("penaltyKickGoals", None)
+    if espn_taken is not None and taken >= espn_taken:
+        stats.update(penaltyKickGoals=scored, penaltyKickShots=taken)
+    return stats
+
+
 def match_lineups(rosters: Any) -> Optional[dict]:
     """Each side's formation, starting eleven and bench; None until a lineup
     is announced. A side that isn't out yet has no starters."""
@@ -1850,7 +2201,9 @@ def match_report(summary: Optional[dict]) -> Optional[dict]:
     events = report_events(
         summary.get("keyEvents"), {ids["home"]: "home", ids["away"]: "away"}
     )
-    stats = report_stats(by_team.get(ids["home"], {}), by_team.get(ids["away"], {}))
+    stats = report_stats(
+        *(logged_penalties(by_team.get(ids[side], {}), events, side) for side in ("home", "away"))
+    )
     if ((competition.get("status") or {}).get("type") or {}).get("state") == "pre":
         stats = []  # all zeros, if any
     lineups = match_lineups(summary.get("rosters"))
@@ -2103,7 +2456,19 @@ def build_sections(extras: dict, team_id: str, now: datetime) -> dict:
             ),
         ),
         "players": players,
+        "player_pages": player_pages(
+            players, extras.get("athlete_stats") or {}, extras.get("athlete_overviews") or {}
+        ),
         "teams": teams,
+        "trends": club_trends(
+            table, season_matches(extras, team_id), team_id, extras.get("match_xg") or {}
+        )
+        if len(groups) == 1 else {},
+        "head_to_head": {
+            event_id: meetings
+            for event_id, meetings in (extras.get("head_to_head") or {}).items()
+            if meetings
+        },
         "league_averages": league_averages,
         "leaders": league_leaders(extras.get("leaders"), team_id),
         "news": merge_news(
@@ -2134,6 +2499,104 @@ def write_ticker_json(document: dict, path: str = DEFAULT_TICKER_JSON_PATH) -> N
         json.dump(document, f, separators=(",", ":"), ensure_ascii=False)
     os.replace(tmp_path, path)
     log.info("wrote %s (mode=%s)", path, document.get("mode"))
+
+
+class MatchRecorder:
+    """Records the document through each of the team's matches, for the
+    terminal client to replay (`-replay`) and for tests.
+
+    A recording has a line of JSON per document: `at`, when it was generated,
+    `set`, the sections that differ from the line before, and `drop`, those
+    that are gone. Each report and club counts as a section of its own, named
+    like "match_reports/123". `full` marks a line that starts afresh, as after
+    a restart. Every line is written out whole, so losing power costs at most
+    the last one.
+    """
+
+    SPLIT = ("match_reports", "teams", "player_pages", "head_to_head")
+
+    def __init__(self, directory: str) -> None:
+        self._directory = directory
+        self._event_id = ""
+        self._until: Optional[datetime] = None
+        self._path = ""
+        self._last: dict[str, Any] = {}
+
+    def record(self, document: dict, now: datetime) -> None:
+        """Never raises: a full disk mustn't stop the ticker."""
+        try:
+            self._record(document, now)
+        except (OSError, ValueError) as exc:
+            log.error("could not record the match: %s", exc)
+            self._last = {}  # start afresh, in case part of a line was written
+
+    def _record(self, document: dict, now: datetime) -> None:
+        event_id = self._match_on(document, now)
+        if event_id:
+            if event_id != self._event_id:
+                self._event_id, self._path, self._last = event_id, "", {}
+            self._until = now + RECORD_AFTER
+        elif self._until is None or now > self._until:
+            self._event_id, self._until, self._last = "", None, {}
+            return
+
+        if not self._path:
+            self._path = self._open(now)
+        sections = self._sections(document)
+        line: dict[str, Any] = {
+            "at": document["generated_at"],
+            "set": {
+                key: value
+                for key, value in sections.items()
+                if key not in self._last or self._last[key] != value
+            },
+        }
+        if not self._last:
+            line["full"] = True
+        dropped = sorted(self._last.keys() - sections.keys())
+        if dropped:
+            line["drop"] = dropped
+        text = json.dumps(line, separators=(",", ":"), ensure_ascii=False)
+        with open(self._path, "a", encoding="utf-8") as f:
+            # The blank line before a fresh start ends any line cut short.
+            f.write(("\n" if not self._last else "") + text + "\n")
+        self._last = sections
+
+    @staticmethod
+    def _match_on(document: dict, now: datetime) -> str:
+        """The event id of the team's match if it's on or its lineups are
+        due, else ""."""
+        if document["mode"] == "live":
+            return document["live"].get("event_id") or ""
+        for fixture in (document.get("fixtures") or [])[:1]:
+            kickoff = _parse_utc(fixture["kickoff_utc"])
+            if kickoff and kickoff - now <= LINEUP_WINDOW:
+                return fixture["event_id"]
+        return ""
+
+    def _sections(self, document: dict) -> dict[str, Any]:
+        sections = {}
+        for key, value in document.items():
+            if key in self.SPLIT:
+                sections.update({f"{key}/{name}": part for name, part in value.items()})
+            else:
+                sections[key] = value
+        return sections
+
+    def _open(self, now: datetime) -> str:
+        """The match's recording, which may exist from before a restart, after
+        deleting the oldest of the others."""
+        os.makedirs(self._directory, exist_ok=True)
+        names = sorted(n for n in os.listdir(self._directory) if n.endswith(".jsonl"))
+        name = next(
+            (n for n in names if n.endswith(f"-{self._event_id}.jsonl")),
+            f"{now:%Y-%m-%d}-{self._event_id}.jsonl",
+        )
+        others = [n for n in names if n != name]
+        for old in others[: max(0, len(others) - RECORDINGS_KEPT + 1)]:
+            os.remove(os.path.join(self._directory, old))
+        log.info("recording the match to %s", name)
+        return os.path.join(self._directory, name)
 
 
 # --------------------------------------------------------------------------
@@ -2299,11 +2762,18 @@ def run_loop() -> None:
 
     session = make_session()
     cache = ExtrasCache()
+    recorder = None
+    if config.record_matches:
+        recorder = MatchRecorder(
+            os.path.join(os.path.dirname(config.ticker_json_path), RECORDINGS_DIR)
+        )
     backoff = INITIAL_BACKOFF_SECONDS
 
     while not _shutdown_event.is_set():
         try:
             document = run_once(session, config, cache)
+            if recorder:
+                recorder.record(document, datetime.now(timezone.utc))
         except Exception as exc:
             log.exception("cycle failed unexpectedly; retrying in %ss", backoff)
             push_kuma_heartbeat(
